@@ -269,3 +269,189 @@ test("prepareImage rejects non-images, SVG, disguised SVG, and files over 25 MB 
   };
   await assert.rejects(() => prepareImage(huge), /25 MB/);
 });
+
+test("F005b GC re-checks live pins acquired during async scan, serializes deletes, and skips on corrupt metadata", async () => {
+  const now = new Date("2026-10-26T10:00:00.000Z");
+  const oldIso = new Date(now.getTime() - DEFAULT_GC_GRACE_MS - 60_000).toISOString();
+  const backend = createMemoryBackend({
+    initial: [
+      ["old-pinned-mid-scan", new Blob(["a"], { type: "image/webp" }), oldIso],
+      ["old-orphan", new Blob(["b"], { type: "image/webp" }), oldIso],
+    ],
+  });
+  const baseStore = createAttachmentStore({ backend });
+
+  const livePins = new Set();
+  let releaseEntries;
+  const entriesPaused = new Promise((resolve) => {
+    releaseEntries = resolve;
+  });
+  const pausedStore = {
+    ...baseStore,
+    async entries() {
+      const list = await baseStore.entries();
+      await entriesPaused;
+      return list;
+    },
+  };
+
+  let lockCalls = 0;
+  const gcPromise = garbageCollectAttachments(pausedStore, [], {
+    now: () => now,
+    getPreserveIds: () => livePins,
+    serializeDelete: async (fn) => {
+      lockCalls += 1;
+      return fn();
+    },
+  });
+
+  // Acquire pin while async entries() scan is still in flight.
+  livePins.add("old-pinned-mid-scan");
+  releaseEntries();
+
+  const res = await gcPromise;
+  assert.equal(res.skipped, false);
+  assert.deepEqual(res.deleted, ["old-orphan"]);
+  assert.equal(lockCalls, 1);
+  assert.ok(await baseStore.get("old-pinned-mid-scan"));
+  assert.equal(await baseStore.get("old-orphan"), null);
+
+  // Corrupt metadata (getPreserveIds returns null) skips GC completely.
+  await backend.put("old-keep-corrupt", new Blob(["c"], { type: "image/webp" }));
+  const corruptBackend = createMemoryBackend({
+    initial: [["old-keep-corrupt", new Blob(["c"], { type: "image/webp" }), oldIso]],
+  });
+  const corruptRes = await garbageCollectAttachments(
+    createAttachmentStore({ backend: corruptBackend }),
+    [],
+    {
+      now: () => now,
+      getPreserveIds: () => null,
+    },
+  );
+  assert.equal(corruptRes.skipped, true);
+  assert.deepEqual(corruptRes.deleted, []);
+  assert.ok(await corruptBackend.get("old-keep-corrupt"));
+});
+
+test("B-O-01: delete during scan, then Undo keeps the image (signed out)", async () => {
+  const { createStore } = await import("../src/store.js");
+  const now = new Date("2026-10-26T10:00:00.000Z");
+  const oldIso = new Date(now.getTime() - 3 * DEFAULT_GC_GRACE_MS).toISOString();
+
+  // Case 1: task with >24 h image deleted mid-scan (reproduces Opus gc-undo-probe.mjs)
+  const store = createStore(
+    [
+      {
+        id: "p1",
+        name: "Default",
+        todos: [
+          {
+            id: "t1",
+            title: "Keep my image",
+            description: "",
+            dueDate: "",
+            priority: "medium",
+            completed: false,
+            createdAt: oldIso,
+            attachments: [
+              {
+                id: "img1",
+                type: "image/webp",
+                width: 1,
+                height: 1,
+                size: 1,
+                name: "a.webp",
+                createdAt: oldIso,
+              },
+            ],
+          },
+        ],
+      },
+    ],
+    { save: () => true },
+  );
+  const blobs = new Map([
+    ["img1", { createdAt: oldIso }],
+    ["orphan-old", { createdAt: oldIso }],
+  ]);
+  const att = {
+    checkAvailable: async () => true,
+    entries: async () => {
+      store.mutate("Task deleted", (p) => {
+        p[0].todos = [];
+      });
+      return [...blobs].map(([id, v]) => ({ id, createdAt: v.createdAt }));
+    },
+    keys: async () => [...blobs.keys()],
+    delete: async (id) => {
+      blobs.delete(id);
+    },
+  };
+
+  const gc = await garbageCollectAttachments(att, store.projects, {
+    now: () => now,
+    preserveIds: new Set(),
+    getProjects: () => store.projects,
+    getPreserveIds: () => new Set(),
+    shouldSkip: () => false,
+  });
+  assert.equal(gc.skipped, false);
+  assert.deepEqual(gc.deleted, ["orphan-old"]);
+  assert.equal(blobs.has("img1"), true);
+  assert.equal(store.undo(), "Task deleted");
+  assert.equal(store.projects[0].todos.length, 1);
+  assert.equal(store.projects[0].todos[0].attachments[0].id, "img1");
+  assert.equal(blobs.has("img1"), true);
+
+  // Case 2: image added & deleted mid-scan (only in Undo snapshot, not at scan start) is also kept
+  const store2 = createStore([{ id: "p1", name: "Default", todos: [] }], { save: () => true });
+  const blobs2 = new Map([["img-undo-only", { createdAt: oldIso }]]);
+  const att2 = {
+    checkAvailable: async () => true,
+    entries: async () => {
+      store2.mutate("Add", (p) => {
+        p[0].todos.push({
+          id: "t2",
+          title: "Transient",
+          description: "",
+          dueDate: "",
+          priority: "medium",
+          completed: false,
+          createdAt: oldIso,
+          attachments: [
+            {
+              id: "img-undo-only",
+              type: "image/webp",
+              width: 1,
+              height: 1,
+              size: 1,
+              name: "b.webp",
+              createdAt: oldIso,
+            },
+          ],
+        });
+      });
+      store2.mutate("Delete", (p) => {
+        p[0].todos = [];
+      });
+      return [...blobs2].map(([id, v]) => ({ id, createdAt: v.createdAt }));
+    },
+    keys: async () => [...blobs2.keys()],
+    delete: async (id) => {
+      blobs2.delete(id);
+    },
+  };
+  await garbageCollectAttachments(att2, store2.projects, {
+    now: () => now,
+    preserveIds: new Set(),
+    getProjects: () => store2.projects,
+    getPreserveIds: () =>
+      store2.undoProjects
+        ? collectReferencedAttachmentIds(store2.undoProjects)
+        : new Set(),
+  });
+  assert.equal(blobs2.has("img-undo-only"), true);
+  store2.undo();
+  assert.equal(store2.projects[0].todos[0].attachments[0].id, "img-undo-only");
+});

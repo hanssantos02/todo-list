@@ -1,6 +1,7 @@
 import { isValidDate } from "./todo.js";
 
-const storageKey = "todo-projects";
+export const STORAGE_KEY = "todo-projects";
+const storageKey = STORAGE_KEY;
 const maxV1BackupBytes = 5 * 1024 * 1024;
 const maxV2BackupBytes = 150 * 1024 * 1024;
 export const MAX_ATTACHMENTS_PER_TASK = 10;
@@ -14,7 +15,7 @@ const allowedAttachmentTypes = new Set([
 const dangerousKeys = new Set(["__proto__", "prototype", "constructor"]);
 const base64Pattern = /^[A-Za-z0-9+/]+={0,2}$/;
 
-function assertSafeKeys(value) {
+export function assertSafeKeys(value) {
   if (!value || typeof value !== "object") return;
   for (const key of Object.keys(value)) {
     if (dangerousKeys.has(key))
@@ -143,7 +144,7 @@ function normalizeAttachments(value, attachmentIds, { strict = false } = {}) {
   return result;
 }
 
-function normalizeProjects(value, { strict = false, limited = false } = {}) {
+export function normalizeProjects(value, { strict = false, limited = false } = {}) {
   if (!Array.isArray(value)) throw new Error("Projects must be a list.");
   const ids = new Set();
   const attachmentIds = new Set();

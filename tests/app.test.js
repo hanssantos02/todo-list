@@ -1553,3 +1553,503 @@ test("F005a Settings Sync section reflects unconfigured and configured states wi
     network.restore();
   }
 });
+
+test("F005b signed-out mountApp keeps zero sync keys or active sync paths", () => {
+  setup(fixture());
+  assert.equal(app.sync, null);
+  input("#capture-title", "Signed out task");
+  submit("#capture-form");
+  assert.equal(window.localStorage.getItem("ledger-sync-outbox"), null);
+  assert.equal(window.localStorage.getItem("ledger-sync-applied"), null);
+  assert.equal(window.localStorage.getItem("ledger-sync-ledger-hash"), null);
+  assert.equal(window.localStorage.getItem("ledger-sync-status"), null);
+});
+
+test("F005b cross-tab verified sync refresh updates clean follower and protects dirty tabs", async () => {
+  const { APPLIED_KEY, hashLedgerText } = await import("../src/sync.js");
+  setup(fixture(), { sync: true });
+  assert.ok(app.sync);
+
+  // Clean follower receives verified sync write -> updates view with no conflict banner
+  const nextLedger = [
+    {
+      id: "p2",
+      name: "Home",
+      todos: [
+        {
+          id: "t-remote",
+          title: "Synced from leader",
+          description: "",
+          dueDate: "2026-10-24",
+          priority: "high",
+          completed: false,
+          createdAt: "2026-10-24T10:00:00.000Z",
+          attachments: [],
+        },
+      ],
+    },
+  ];
+  const serialized = JSON.stringify(nextLedger);
+  window.localStorage.setItem(
+    APPLIED_KEY,
+    JSON.stringify({ hash: hashLedgerText(serialized), owner: null }),
+  );
+  window.localStorage.setItem("todo-projects", serialized);
+  window.dispatchEvent(
+    new window.StorageEvent("storage", {
+      key: "todo-projects",
+      newValue: serialized,
+    }),
+  );
+  assert.equal($("#storage-warning").hidden, true);
+  assert.equal(app.store.projects.length, 1);
+  assert.equal(app.store.projects[0].id, "p2");
+  assert.match($("#tasks").textContent, /Synced from leader/);
+
+  // Dirty capture draft receives verified sync write -> preserves draft & blocks submit
+  input("#capture-title", "Unsaved draft");
+  const nextLedger2 = [
+    {
+      id: "p2",
+      name: "Home",
+      todos: [
+        {
+          id: "t-remote-2",
+          title: "Another sync update",
+          description: "",
+          dueDate: "2026-10-24",
+          priority: "medium",
+          completed: false,
+          createdAt: "2026-10-24T10:05:00.000Z",
+          attachments: [],
+        },
+      ],
+    },
+  ];
+  const serialized2 = JSON.stringify(nextLedger2);
+  window.localStorage.setItem(
+    APPLIED_KEY,
+    JSON.stringify({ hash: hashLedgerText(serialized2), owner: null }),
+  );
+  window.localStorage.setItem("todo-projects", serialized2);
+  window.dispatchEvent(
+    new window.StorageEvent("storage", {
+      key: "todo-projects",
+      newValue: serialized2,
+    }),
+  );
+  assert.equal($("#storage-warning").hidden, false);
+  assert.equal($("#capture-title").value, "Unsaved draft");
+  assert.equal(app.store.projects[0].todos[0].id, "t-remote");
+  submit("#capture-form");
+  assert.equal(app.store.projects[0].todos.length, 1);
+});
+
+test("F005b import remaps colliding attachment ID with different same-size bytes and preserves Undo image", async () => {
+  const originalBytes = new Uint8Array([1, 2, 3, 4, 5]);
+  const replacementBytes = new Uint8Array([9, 8, 7, 6, 5]);
+  const backend = createMemoryBackend({
+    initial: [["img-dup", new Blob([originalBytes], { type: "image/webp" })]],
+  });
+  const attachments = createAttachmentStore({ backend });
+  const initialData = fixture();
+  initialData[0].todos[0].attachments = [
+    {
+      id: "img-dup",
+      type: "image/webp",
+      width: 100,
+      height: 100,
+      size: 5,
+      name: "orig.webp",
+      createdAt: "2026-10-24T10:00:00.000Z",
+    },
+  ];
+  setup(initialData, { attachments, prepareImage: stubPrepareImage });
+  click('#desktop-sidebar [data-action="settings"]');
+
+  const importedData = [
+    {
+      id: "p-imp",
+      name: "Imported",
+      todos: [
+        {
+          id: "t-imp",
+          title: "Replaced",
+          description: "",
+          dueDate: "2026-10-24",
+          priority: "medium",
+          completed: false,
+          createdAt: "2026-10-24T10:00:00.000Z",
+          attachments: [
+            {
+              id: "img-dup",
+              type: "image/webp",
+              width: 100,
+              height: 100,
+              size: 5,
+              name: "new.webp",
+              createdAt: "2026-10-24T10:01:00.000Z",
+            },
+          ],
+        },
+      ],
+    },
+  ];
+  const backupJson = exportBackup(importedData, {
+    "img-dup": { type: "image/webp", data: encodeBase64(replacementBytes) },
+  });
+  Object.defineProperty($("#import-file"), "files", {
+    configurable: true,
+    value: [{ size: backupJson.length, text: async () => backupJson }],
+  });
+  $("#import-file").dispatchEvent(new window.Event("change", { bubbles: true }));
+  await flush(6);
+  click("#confirm-action");
+  await flush(8);
+
+  const importedAttId = all()[0].attachments[0].id;
+  assert.notEqual(importedAttId, "img-dup");
+  const newBlob = await attachments.get(importedAttId);
+  assert.deepEqual([...new Uint8Array(await newBlob.arrayBuffer())], [...replacementBytes]);
+  // Original bytes stay intact and Undo restores the original task referencing img-dup
+  const oldBlob = await attachments.get("img-dup");
+  assert.deepEqual([...new Uint8Array(await oldBlob.arrayBuffer())], [...originalBytes]);
+  click("#undo");
+  assert.equal(all()[0].attachments[0].id, "img-dup");
+});
+
+test("B-O-01: delete during scan, then Undo keeps the image (mounted signed out and signed in)", async () => {
+  const oldIso = new Date(fixed.getTime() - 3 * 24 * 60 * 60 * 1000).toISOString();
+  const imgBytes = new Uint8Array([1, 2, 3, 4]);
+
+  for (const mode of ["signed-out", "signed-in"]) {
+    const backend = createMemoryBackend({
+      initial: [
+        ["img-scan", new Blob([imgBytes], { type: "image/webp" }), oldIso],
+        ["orphan-old", new Blob([new Uint8Array([9])], { type: "image/webp" }), oldIso],
+      ],
+    });
+    const baseStore = createAttachmentStore({ backend });
+    let releaseEntries;
+    let entriesStarted;
+    const startedP = new Promise((r) => {
+      entriesStarted = r;
+    });
+    const pausedP = new Promise((r) => {
+      releaseEntries = r;
+    });
+    const slowAttachments = {
+      ...baseStore,
+      async entries() {
+        const list = await baseStore.entries();
+        entriesStarted();
+        await pausedP;
+        return list;
+      },
+    };
+
+    const data = fixture();
+    data[0].todos[0].attachments = [
+      {
+        id: "img-scan",
+        type: "image/webp",
+        width: 100,
+        height: 100,
+        size: 4,
+        name: "scan.webp",
+        createdAt: oldIso,
+      },
+    ];
+
+    let server = null;
+    if (mode === "signed-in") {
+      const { createMemoryServer } = await import("../src/sync-remote-memory.js");
+      server = createMemoryServer();
+      const fakeScheduler = {
+        now: () => fixed.getTime(),
+        setTimeout: () => 1,
+        clearTimeout: () => {},
+        isOnline: () => true,
+        isVisible: () => true,
+        on: () => () => {},
+      };
+      setup(data, {
+        attachments: slowAttachments,
+        prepareImage: stubPrepareImage,
+        sync: { scheduler: fakeScheduler, locks: null },
+      });
+      await app.sync.start({ userId: "user-a", remote: server.connect("user-a") });
+    } else {
+      setup(data, {
+        attachments: slowAttachments,
+        prepareImage: stubPrepareImage,
+      });
+      assert.equal(app.sync, null);
+    }
+
+    await startedP;
+    // Delete task while startup GC scan is paused mid-flight
+    click("#tasks .task-title");
+    click("#delete-task");
+    assert.equal(all().length, 0);
+
+    // Resume GC and let it finish
+    releaseEntries();
+    await app.startupReady;
+
+    // Eligible orphan was deleted, but img-scan survived for Undo!
+    assert.equal(await baseStore.get("orphan-old"), null);
+    assert.ok(await baseStore.get("img-scan"));
+
+    // Undo restores task and image bytes are still present
+    click("#undo");
+    assert.equal(all().length, 1);
+    assert.equal(all()[0].attachments[0].id, "img-scan");
+    const restored = await baseStore.get("img-scan");
+    assert.ok(restored);
+    assert.deepEqual([...new Uint8Array(await restored.arrayBuffer())], [...imgBytes]);
+
+    app.destroy();
+    dom.window.close();
+  }
+});
+
+test("B-O-02: mountApp without sync preserves linked outbox owner and next engine start picks up edits", async () => {
+  const { OUTBOX_KEY, readOutbox } = await import("../src/sync.js");
+  const { createMemoryServer } = await import("../src/sync-remote-memory.js");
+  const server = createMemoryServer();
+
+  const backing = new Map([["todo-projects", JSON.stringify(fixture())]]);
+  const sharedStorage = {
+    getItem: (k) => (backing.has(k) ? backing.get(k) : null),
+    setItem: (k, v) => backing.set(k, String(v)),
+    removeItem: (k) => backing.delete(k),
+  };
+  const makeFakeScheduler = () => ({
+    now: () => fixed.getTime(),
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    isOnline: () => true,
+    isVisible: () => true,
+    on: () => () => {},
+  });
+
+  // First mount with sync: link account and sync initial fixture
+  setup(undefined, {
+    storage: sharedStorage,
+    sync: { scheduler: makeFakeScheduler(), locks: null },
+  });
+  await app.sync.start({ userId: "user-a", remote: server.connect("user-a") });
+  assert.equal(readOutbox(sharedStorage).outbox.owner, "user-a");
+  assert.equal(readOutbox(sharedStorage).outbox.entries.length, 0);
+  app.destroy();
+  dom.window.close();
+
+  // Mount without sync (sync: null): keep local behavior and do NOT lose linked owner!
+  setup(undefined, { storage: sharedStorage });
+  assert.equal(app.sync, null);
+  input("#capture-title", "Added while sync disabled");
+  submit("#capture-form");
+  assert.equal(all().length, 2);
+  assert.equal(readOutbox(sharedStorage).outbox.owner, "user-a");
+  assert.equal(readOutbox(sharedStorage).outbox.entries.length, 0);
+  app.destroy();
+  dom.window.close();
+
+  // Next mount with sync: start picks up unqueued local task and pushes it to server
+  setup(undefined, {
+    storage: sharedStorage,
+    sync: { scheduler: makeFakeScheduler(), locks: null },
+  });
+  await app.sync.start({ userId: "user-a", remote: server.connect("user-a") });
+  await app.sync.whenIdle();
+  const titles = all().map((t) => t.title);
+  assert.ok(titles.includes("Added while sync disabled"));
+  assert.ok(
+    server
+      .inspect("user-a")
+      .tasks.some((t) => t.title === "Added while sync disabled" && !t.deleted),
+  );
+  assert.equal(sharedStorage.getItem(OUTBOX_KEY) !== null, true);
+});
+
+test("B-O-06: mounted app handles outbox storage events once via single listener path", async () => {
+  const { OUTBOX_KEY, createBrowserScheduler, readOutbox } = await import(
+    "../src/sync.js"
+  );
+  const { createMemoryServer } = await import("../src/sync-remote-memory.js");
+  const server = createMemoryServer();
+
+  let outboxReads = 0;
+  let counting = false;
+  const backing = new Map([["todo-projects", JSON.stringify(fixture())]]);
+  const spyStorage = {
+    getItem(key) {
+      if (counting && key === OUTBOX_KEY) outboxReads += 1;
+      return backing.has(key) ? backing.get(key) : null;
+    },
+    setItem(key, value) {
+      backing.set(key, String(value));
+    },
+    removeItem(key) {
+      backing.delete(key);
+    },
+  };
+
+  setup(undefined, {
+    storage: spyStorage,
+    sync: {
+      locks: null,
+      scheduler: {
+        now: () => fixed.getTime(),
+        setTimeout: () => 1,
+        clearTimeout: () => {},
+        isOnline: () => true,
+        isVisible: () => true,
+        on(event, fn) {
+          return createBrowserScheduler({
+            win: dom.window,
+            doc: dom.window.document,
+            nav: dom.window.navigator,
+          }).on(event, fn);
+        },
+      },
+    },
+  });
+  await app.sync.start({ userId: "user-a", remote: server.connect("user-a") });
+
+  const outbox = readOutbox(spyStorage).outbox;
+  outbox.entries.push({ table: "tasks", id: "t-other-tab", rev: "r-other" });
+  const serialized = JSON.stringify(outbox);
+  spyStorage.setItem(OUTBOX_KEY, serialized);
+
+  counting = true;
+  window.dispatchEvent(
+    new window.StorageEvent("storage", {
+      key: OUTBOX_KEY,
+      newValue: serialized,
+    }),
+  );
+  counting = false;
+
+  // Single listener path: handleStorageEvent reads OUTBOX_KEY exactly once per window storage event!
+  assert.equal(outboxReads, 1);
+});
+
+test("R2-B-05 (M1b): task deleted after startup before GC first scan keeps image on Undo (signed out and signed in)", async () => {
+  const oldIso = new Date(fixed.getTime() - 3 * 24 * 60 * 60 * 1000).toISOString();
+  const imgBytes = new Uint8Array([11, 22, 33, 44]);
+
+  for (const mode of ["signed-out", "signed-in"]) {
+    const backend = createMemoryBackend({
+      initial: [
+        ["img-undo-isolated", new Blob([imgBytes], { type: "image/webp" }), oldIso],
+        ["orphan-old", new Blob([new Uint8Array([9])], { type: "image/webp" }), oldIso],
+      ],
+    });
+    const baseStore = createAttachmentStore({ backend });
+
+    // Pause the VERY FIRST checkAvailable() call in mountApp's startupReady so
+    // garbageCollectAttachments() has NOT been called or snapshotted initialReferenced yet!
+    let releaseStartupGc;
+    let checkStarted;
+    let firstCheck = true;
+    const checkStartedP = new Promise((r) => {
+      checkStarted = r;
+    });
+    const gateP = new Promise((r) => {
+      releaseStartupGc = r;
+    });
+    const gatedAttachments = {
+      ...baseStore,
+      async checkAvailable() {
+        if (firstCheck) {
+          firstCheck = false;
+          checkStarted();
+          await gateP;
+        }
+        return baseStore.checkAvailable();
+      },
+    };
+
+    const data = fixture();
+    data[0].todos[0].attachments = [
+      {
+        id: "img-undo-isolated",
+        type: "image/webp",
+        width: 100,
+        height: 100,
+        size: 4,
+        name: "undo.webp",
+        createdAt: oldIso,
+      },
+    ];
+
+    if (mode === "signed-in") {
+      const { createMemoryServer } = await import("../src/sync-remote-memory.js");
+      const { readOutbox } = await import("../src/sync.js");
+      const server = createMemoryServer();
+      const fakeScheduler = {
+        now: () => fixed.getTime(),
+        setTimeout: () => 1,
+        clearTimeout: () => {},
+        isOnline: () => true,
+        isVisible: () => true,
+        on: () => () => {},
+      };
+      setup(data, {
+        attachments: gatedAttachments,
+        prepareImage: stubPrepareImage,
+        sync: { scheduler: fakeScheduler, locks: null },
+      });
+      await checkStartedP;
+      await app.sync.start({ userId: "user-a", remote: server.connect("user-a") });
+      await app.sync.whenIdle();
+
+      // Delete the task AND sync the delete BEFORE GC even starts its first scan!
+      // Now store.projects is empty AND outbox is empty (tombstone already acked);
+      // ONLY store.undoProjects protects img-undo-isolated!
+      click("#tasks .task-title");
+      click("#delete-task");
+      assert.equal(all().length, 0);
+      await app.sync.syncNow();
+      await app.sync.whenIdle();
+      assert.equal(readOutbox(window.localStorage).outbox.entries.length, 0);
+      assert.equal(readOutbox(window.localStorage).outbox.pendingUploads.length, 0);
+      assert.equal(app.store.undoAvailable, true);
+    } else {
+      setup(data, {
+        attachments: gatedAttachments,
+        prepareImage: stubPrepareImage,
+      });
+      assert.equal(app.sync, null);
+      await checkStartedP;
+
+      // Delete the task BEFORE GC starts its first scan:
+      // store.projects has no references, outbox is null; ONLY store.undoProjects protects img-undo-isolated!
+      click("#tasks .task-title");
+      click("#delete-task");
+      assert.equal(all().length, 0);
+      assert.equal(app.store.undoAvailable, true);
+    }
+
+    // Now allow startup GC to start and run its first scan!
+    releaseStartupGc();
+    await app.startupReady;
+
+    // Eligible orphan was collected, while Undo-snapshot-protected image survived!
+    assert.equal(await baseStore.get("orphan-old"), null);
+    assert.ok(await baseStore.get("img-undo-isolated"));
+
+    // Undo restores the task and its image bytes remain intact
+    click("#undo");
+    assert.equal(all().length, 1);
+    assert.equal(all()[0].attachments[0].id, "img-undo-isolated");
+    const restored = await baseStore.get("img-undo-isolated");
+    assert.ok(restored);
+    assert.deepEqual([...new Uint8Array(await restored.arrayBuffer())], [...imgBytes]);
+
+    app.destroy();
+    dom.window.close();
+  }
+});

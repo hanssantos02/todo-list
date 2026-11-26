@@ -158,3 +158,66 @@ test("real domain/store/storage chain survives editing, moves, completion, undo 
   );
   assert.deepEqual(parseBackup(exportBackup(loaded.projects)), loaded.projects);
 });
+
+test("F005b store persistence metadata, applyRemote, refreshExternal, and initialFallbackId", () => {
+  const emptyStore = createStore([]);
+  assert.equal(emptyStore.initialFallbackId, emptyStore.projects[0].id);
+
+  const calls = [];
+  let allowSave = true;
+  const store = createStore(fixture(), {
+    save: (projects, meta) => {
+      calls.push({ projects: structuredClone(projects), meta: structuredClone(meta) });
+      return allowSave;
+    },
+  });
+  assert.equal(store.initialFallbackId, null);
+
+  store.mutate("Renamed", (projects) => {
+    projects[0].name = "Studio";
+  });
+  assert.equal(calls.at(-1).meta.origin, "local");
+  assert.equal(calls.at(-1).meta.before[0].name, "Home");
+  assert.equal(calls.at(-1).meta.after[0].name, "Studio");
+  assert.equal(store.undoAvailable, true);
+
+  // applyRemote with dismissUndo: false preserves Undo and emits origin: "sync"
+  store.applyRemote(
+    [{ id: "p", name: "Studio", todos: [{ id: "t", title: "Read", completed: false }] }],
+    { dismissUndo: false },
+  );
+  assert.equal(calls.at(-1).meta.origin, "sync");
+  assert.equal(store.undoAvailable, true);
+
+  // applyRemote with default dismissUndo: true clears Undo without creating a new Undo
+  store.applyRemote([
+    { id: "p", name: "Remote", todos: [{ id: "t", title: "Synced", completed: true }] },
+  ]);
+  assert.equal(store.undoAvailable, false);
+  assert.equal(store.projects[0].name, "Remote");
+
+  // applyRemote rolls back on save failure
+  allowSave = false;
+  assert.throws(
+    () => store.applyRemote([{ id: "p", name: "Fail", todos: [] }]),
+    /save/,
+  );
+  assert.equal(store.projects[0].name, "Remote");
+  allowSave = true;
+
+  // refreshExternal updates in-memory state without calling save()
+  const saveCountBefore = calls.length;
+  store.refreshExternal([{ id: "p2", name: "From tab", todos: [] }]);
+  assert.equal(calls.length, saveCountBefore);
+  assert.equal(store.projects[0].id, "p2");
+  assert.equal(store.undoAvailable, false);
+
+  // undo and replace pass their origins
+  store.mutate("Edit", (projects) => {
+    projects[0].name = "Edited";
+  });
+  store.undo();
+  assert.equal(calls.at(-1).meta.origin, "undo");
+  store.replace([{ id: "imp", name: "Imported", todos: [] }]);
+  assert.equal(calls.at(-1).meta.origin, "import");
+});

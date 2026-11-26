@@ -2,7 +2,7 @@
 
 | Active feature | Status | Next role | Next action |
 |---|---|---|---|
-| F005b · Sync engine (offline) | BUILT · next review (Opus; Astra when Codex is back) | Reviewer (Opus; Astra when Codex is back) | Independent review of F005b diff and evidence against AC1–AC10. |
+| F005c · Supabase adapter, sign-in UI and images | PLANNING | Planner (Chief; Codex out) | Detail F005c per F005.md split. |
 
 ## Features
 
@@ -14,6 +14,6 @@
 | F004 · Image attachments on tasks | DONE | [Round 2 review (Opus)](features/F004.md) |
 | F005 · Sign in and sync (Supabase) | READY | [Design + split (Opus)](features/F005.md). Live checks wait on A-012 (Supabase project); deploy on A-013. |
 | F005a · Schema, RLS and config | DONE · live SQL passed (Hans, Nov 26) | — | — |
-| F005b · Sync engine (offline) | BUILT · next review (Opus; Astra when Codex is back) | [Implementation handoff](features/F005b.md#implementation-handoff-neon-or-solsonnet-for-t1) |
+| F005b · Sync engine (offline) | DONE · Opus ×4 (Astra waived by Hans) | [Handoff](features/F005b.md) |
 
 The [backlog](FEATURES.md) controls order and dependencies.

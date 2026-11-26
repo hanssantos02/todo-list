@@ -316,3 +316,24 @@ test("v1 and v2 backups validate files, missing entries, corrupt base64, and siz
     );
   }
 });
+
+test("F005b shared normalizeProjects keeps todo-projects and backup compatibility", () => {
+  assert.equal(storage.STORAGE_KEY, "todo-projects");
+  const normalized = storage.normalizeProjects([
+    {
+      id: "p1",
+      name: "Stream",
+      todos: [{ id: "t1", title: "Go live", dueDate: "legacy-text" }],
+    },
+  ]);
+  assert.equal(normalized[0].todos[0].dueDate, "legacy-text");
+  assert.equal(normalized[0].todos[0].priority, "medium");
+  assert.deepEqual(normalized[0].todos[0].attachments, []);
+  assert.throws(
+    () =>
+      storage.normalizeProjects([
+        { id: "dup", name: "A", todos: [{ id: "dup", title: "B" }] },
+      ]),
+    /unique/i,
+  );
+});

@@ -354,12 +354,27 @@ export async function garbageCollectAttachments(
     preserveIds = new Set(),
     now = () => new Date(),
     graceMs = DEFAULT_GC_GRACE_MS,
+    getProjects = null,
+    getPreserveIds = null,
+    shouldSkip = null,
+    serializeDelete = null,
   } = {},
 ) {
-  if (blocked || !attachmentStore) return { deleted: [], skipped: true };
+  if (blocked || !attachmentStore || shouldSkip?.()) {
+    return { deleted: [], skipped: true };
+  }
+  const initialReferenced = collectReferencedAttachmentIds(projects);
+  if (getProjects) {
+    for (const id of collectReferencedAttachmentIds(getProjects())) {
+      initialReferenced.add(id);
+    }
+  }
+  const initialExtraPreserved = getPreserveIds ? getPreserveIds() : new Set();
+  if (initialExtraPreserved === null) {
+    return { deleted: [], skipped: true };
+  }
   const ready = await attachmentStore.checkAvailable();
-  if (!ready) return { deleted: [], skipped: true };
-  const referenced = collectReferencedAttachmentIds(projects);
+  if (!ready || shouldSkip?.()) return { deleted: [], skipped: true };
   const nowMs = resolveNowMs(now);
   const effectiveGraceMs =
     typeof graceMs === "number" && Number.isFinite(graceMs) && graceMs >= 0
@@ -369,15 +384,55 @@ export async function garbageCollectAttachments(
     typeof attachmentStore.entries === "function"
       ? await attachmentStore.entries()
       : (await attachmentStore.keys()).map((id) => ({ id, createdAt: null }));
+  if (shouldSkip?.()) return { deleted: [], skipped: true };
+
+  const isProtected = (id) => {
+    if (initialReferenced.has(id) || preserveIds.has(id)) return true;
+    if (getProjects) {
+      const liveReferenced = collectReferencedAttachmentIds(getProjects());
+      if (liveReferenced.has(id)) return true;
+    }
+    if (getPreserveIds) {
+      const livePreserved = getPreserveIds();
+      if (livePreserved === null) return null;
+      if (livePreserved.has(id)) return true;
+    }
+    return false;
+  };
+
   const deleted = [];
   for (const entry of storedEntries) {
+    if (shouldSkip?.()) return { deleted, skipped: true };
     const id = entry?.id;
-    if (!id || referenced.has(id) || preserveIds.has(id)) continue;
+    if (!id) continue;
     const createdAtMs = parseTimestampMs(entry.createdAt);
     if (createdAtMs === null) continue;
     if (nowMs - createdAtMs < effectiveGraceMs) continue;
-    await attachmentStore.delete(id);
-    deleted.push(id);
+    const protectedBefore = isProtected(id);
+    if (protectedBefore === null) return { deleted, skipped: true };
+    if (protectedBefore) continue;
+
+    const attemptDelete = async () => {
+      if (shouldSkip?.()) return "skip";
+      const protectedNow = isProtected(id);
+      if (protectedNow === null) return "skip";
+      if (protectedNow) return "keep";
+      await attachmentStore.delete(id);
+      return "deleted";
+    };
+
+    let outcome;
+    if (serializeDelete) {
+      try {
+        outcome = await serializeDelete(attemptDelete);
+      } catch {
+        return { deleted, skipped: true };
+      }
+    } else {
+      outcome = await attemptDelete();
+    }
+    if (outcome === "skip") return { deleted, skipped: true };
+    if (outcome === "deleted") deleted.push(id);
   }
   return { deleted, skipped: false };
 }

@@ -12,15 +12,24 @@ export function createStore(
 ) {
   let projects = clone(initialProjects);
   let undoState = null;
+  let initialFallbackId = null;
   const ensureProject = () => {
-    if (!projects.length) projects.push(createProject("Default"));
+    if (!projects.length) {
+      const fallback = createProject("Default");
+      projects.push(fallback);
+      return fallback.id;
+    }
+    return null;
   };
-  ensureProject();
+  if (!projects.length) {
+    initialFallbackId = ensureProject();
+  }
 
-  function persist() {
+  function persist(meta) {
     try {
-      if (save(projects) !== true) throw saveError();
-    } catch {
+      if (save(projects, meta) !== true) throw saveError();
+    } catch (error) {
+      if (error?.code === "conflict") throw error;
       throw saveError();
     }
   }
@@ -32,6 +41,12 @@ export function createStore(
     get undoAvailable() {
       return undoState !== null;
     },
+    get undoProjects() {
+      return undoState ? undoState.projects : null;
+    },
+    get initialFallbackId() {
+      return initialFallbackId;
+    },
     mutate(label, callback) {
       if (blocked)
         throw new Error(
@@ -41,7 +56,7 @@ export function createStore(
       try {
         const result = callback(projects);
         ensureProject();
-        persist();
+        persist({ before, after: projects, origin: "local", label });
         undoState = { projects: before, label };
         return result;
       } catch (error) {
@@ -52,10 +67,11 @@ export function createStore(
     undo() {
       if (!undoState) return false;
       const current = projects;
+      const before = clone(projects);
       const previous = undoState;
       projects = clone(previous.projects);
       try {
-        persist();
+        persist({ before, after: projects, origin: "undo", label: previous.label });
         undoState = null;
         return previous.label;
       } catch (error) {
@@ -67,18 +83,43 @@ export function createStore(
       undoState = null;
     },
     // Caller validates the import and confirms replacement before invoking this.
-    replace(replacement, label = "Backup restored") {
+    replace(replacement, label = "Backup restored", { origin = "import" } = {}) {
       const before = projects;
+      const beforeClone = clone(before);
       projects = clone(replacement);
       try {
         ensureProject();
-        persist();
+        persist({ before: beforeClone, after: projects, origin, label });
         undoState = blocked ? null : { projects: before, label };
         blocked = false;
       } catch (error) {
         projects = before;
         throw error;
       }
+    },
+    applyRemote(nextProjects, { dismissUndo = true, unblock = false } = {}) {
+      if (blocked && !unblock)
+        throw new Error(
+          "Saved data needs recovery before changes can be made. Export the original data or restore a validated backup in Settings.",
+        );
+      const before = projects;
+      const beforeClone = clone(before);
+      projects = clone(nextProjects);
+      try {
+        ensureProject();
+        persist({ before: beforeClone, after: projects, origin: "sync", label: "Sync update" });
+        if (dismissUndo) undoState = null;
+        if (unblock) blocked = false;
+      } catch (error) {
+        projects = before;
+        throw error;
+      }
+    },
+    refreshExternal(nextProjects, { dismissUndo = true, unblock = false } = {}) {
+      projects = clone(nextProjects);
+      ensureProject();
+      if (dismissUndo) undoState = null;
+      if (unblock) blocked = false;
     },
   };
 }

@@ -19,11 +19,18 @@ import {
 } from "./storage.js";
 import { createStore } from "./store.js";
 import {
+  collectReferencedAttachmentIds,
   createAttachmentStore,
   garbageCollectAttachments,
 } from "./attachments.js";
 import { prepareImage as defaultPrepareImage } from "./images.js";
 import { syncConfig as defaultSyncConfig } from "./config.js";
+import {
+  createSyncEngine,
+  domainProjectsEqual,
+  prepareImportAttachments,
+  readOutboxProtectedAttachmentIds,
+} from "./sync.js";
 import {
   allTasks,
   dateStatus,
@@ -57,6 +64,7 @@ export function mountApp({
   attachments,
   prepareImage = defaultPrepareImage,
   syncConfig = defaultSyncConfig(),
+  sync = null,
 } = {}) {
   const hasSyncConfig = Boolean(
     syncConfig &&
@@ -66,9 +74,19 @@ export function mountApp({
       syncConfig.anonKey.trim(),
   );
   const $ = (selector) => document.querySelector(selector);
+  const effectiveStorage = storage ?? window.localStorage;
   const initial = readProjects(storage);
+  let syncEngine = null;
   const store = createStore(initial.projects, {
-    save: (projects) => saveProjects(projects, storage),
+    save: (projects, meta) => {
+      if (syncEngine) {
+        if (meta?.origin === "sync") {
+          return syncEngine.persistSyncLedger(projects);
+        }
+        return syncEngine.persistLocalLedger(projects, meta);
+      }
+      return saveProjects(projects, storage);
+    },
     blocked: initial.blocked,
   });
   const attachmentStore = attachments ?? createAttachmentStore();
@@ -119,6 +137,7 @@ export function mountApp({
   let externalConflict = false,
     storageError = initial.error;
   let pendingImport = 0;
+  let importInFlight = false;
   let weekStart = null;
   let calendarMonth = null;
   let calendarActiveDay = null;
@@ -1346,6 +1365,7 @@ export function mountApp({
       }
       if (dialog.id === "settings-dialog") {
         pendingImport++;
+        importInFlight = false;
         $("#data-status").textContent = "";
         $("#data-status").hidden = true;
       }
@@ -1477,7 +1497,13 @@ export function mountApp({
     try {
       if (file.size > MAX_BACKUP_V2_BYTES)
         throw new Error("Backup must be 150 MB or smaller.");
-      const text = await file.text();
+      importInFlight = true;
+      let text;
+      try {
+        text = await file.text();
+      } finally {
+        if (token === pendingImport) importInFlight = false;
+      }
       if (token !== pendingImport || !$("#settings-dialog").open) return;
       const parsed = parseBackupBundle(text);
       const { projects, files, missingIds } = parsed;
@@ -1492,8 +1518,8 @@ export function mountApp({
         imageCount > 0
           ? `, ${count} task${count === 1 ? "" : "s"}, and ${imageCount} image${imageCount === 1 ? "" : "s"}`
           : ` and ${count} task${count === 1 ? "" : "s"}`;
-      const applyReplacement = () => {
-        store.replace(projects);
+      const applyReplacement = (replacementProjects = projects) => {
+        store.replace(replacementProjects);
         storageBlocked = false;
         storageError = null;
         state.projectId = store.projects[0].id;
@@ -1518,25 +1544,34 @@ export function mountApp({
               "Reload the latest ledger before restoring a backup.",
             );
           if (fileEntries.length === 0) {
-            applyReplacement();
+            applyReplacement(projects);
             return;
           }
           return (async () => {
-            const ready = await attachmentStore.checkAvailable();
-            if (!ready) {
-              throw new Error(
-                "Images can't be saved in this browser window.",
-              );
-            }
-            const existingKeys = new Set(await attachmentStore.keys());
+            importInFlight = true;
             const writtenIds = [];
             try {
-              for (const [id, entry] of fileEntries) {
+              const ready = await attachmentStore.checkAvailable();
+              if (!ready) {
+                throw new Error(
+                  "Images can't be saved in this browser window.",
+                );
+              }
+              const prepared = await prepareImportAttachments({
+                projects,
+                files,
+                attachmentStore,
+                isAmbiguousAttachmentId: syncEngine
+                  ? (id) => syncEngine.isAmbiguousAttachmentId(id)
+                  : null,
+              });
+              for (const [id, entry] of Object.entries(prepared.files)) {
+                if (prepared.reused.has(id)) continue;
                 const blob = new Blob([entry.bytes], { type: entry.type });
                 await attachmentStore.put(id, blob);
-                if (!existingKeys.has(id)) writtenIds.push(id);
+                writtenIds.push(id);
               }
-              applyReplacement();
+              applyReplacement(prepared.projects);
             } catch (err) {
               for (const writtenId of writtenIds) {
                 await attachmentStore.delete(writtenId).catch(() => {});
@@ -1551,6 +1586,8 @@ export function mountApp({
                 );
               }
               throw err;
+            } finally {
+              importInFlight = false;
             }
           })();
         },
@@ -1560,15 +1597,155 @@ export function mountApp({
         error("#data-error", err.message);
     }
   });
+  function isDraftDirty() {
+    if (storageBlocked || externalConflict) return true;
+    if ($("#task-dialog")?.open) return true;
+    if ($("#project-dialog")?.open) return true;
+    if ($("#confirm-dialog")?.open) return true;
+    if (editorPendingIds.size > 0 || editorBusyCount > 0) return true;
+    if (importInFlight) return true;
+    const captureTitle = $("#capture-title")?.value ?? "";
+    const captureDesc =
+      $('#capture-form textarea[name="description"]')?.value ?? "";
+    const capturePriority = $("#capture-priority")?.value ?? "medium";
+    if (
+      captureTitle !== "" ||
+      captureDesc !== "" ||
+      capturePriority !== "medium" ||
+      !captureDateIsDefault
+    ) {
+      return true;
+    }
+    return false;
+  }
+  function isTabDirty() {
+    if (isDraftDirty()) return true;
+    if (syncEngine?.getPendingMerge?.()) return true;
+    return false;
+  }
+  function collectLocalProtectedAttachmentIds() {
+    const ids = new Set(editorPendingIds);
+    if (store.undoProjects) {
+      for (const id of collectReferencedAttachmentIds(store.undoProjects)) {
+        ids.add(id);
+      }
+    }
+    return ids;
+  }
+  function revokeAllObjectUrls() {
+    if (viewerState?.objectUrl) {
+      revokeBlobUrl(viewerState.objectUrl);
+      viewerState.objectUrl = null;
+    }
+    if ($("#image-dialog")?.open) $("#image-dialog").close();
+    if ($("#focus-dialog")?.open) $("#focus-dialog").close();
+    for (const url of objectUrls.values()) revokeBlobUrl(url);
+    objectUrls.clear();
+    pendingUrlLoads.clear();
+  }
+  function handleSyncApplied() {
+    if (!store.projects.some((project) => project.id === state.projectId)) {
+      state.projectId = store.projects[0].id;
+    }
+    if (
+      state.filterProject &&
+      !store.projects.some((project) => project.id === state.filterProject)
+    ) {
+      state.filterProject = "";
+      $("#filter-project").value = "";
+    }
+    const liveTaskIds = new Set(
+      allTasks(store.projects).map(({ todo }) => todo.id),
+    );
+    for (const id of [...expanded]) {
+      if (!liveTaskIds.has(id)) expanded.delete(id);
+    }
+    if ($("#focus-dialog")?.open) {
+      const row = findTask(focusingId);
+      if (!row) {
+        if ($("#image-dialog")?.open) $("#image-dialog").close();
+        $("#focus-dialog").close();
+      } else {
+        $("#focus-title").textContent = row.todo.title;
+        $("#focus-project").textContent = row.project.name;
+        $("#focus-meta").textContent =
+          `${prettyDate(row.todo.dueDate)} · ${row.todo.priority} priority`;
+        $("#focus-notes").textContent =
+          row.todo.description || "No notes. Just a little room to focus.";
+      }
+    }
+    if ($("#image-dialog")?.open && viewerState) {
+      const liveAttIds = collectReferencedAttachmentIds(store.projects);
+      const currentItem = viewerState.items[viewerState.index];
+      if (!currentItem || !liveAttIds.has(currentItem.id)) {
+        $("#image-dialog").close();
+      }
+    }
+    if (!store.undoAvailable) {
+      $("#toast").hidden = true;
+    }
+    draw();
+  }
+  function enterExternalConflict() {
+    externalConflict = true;
+    store.dismissUndo();
+    $("#toast").hidden = true;
+    storageError =
+      "Ledger changed in another tab. Export your current ledger if needed, then reload to use the latest data.";
+    warning();
+    if ($("#task-dialog").open) updateEditorAttachmentAvailability();
+    syncEngine?.onExternalConflict();
+  }
+  if (sync) {
+    const syncHost = {
+      storage: effectiveStorage,
+      store,
+      attachments: attachmentStore,
+      now,
+      isBlocked: () => storageBlocked,
+      isConflicted: () => externalConflict,
+      isDirty: isDraftDirty,
+      getProtectedAttachmentIds: collectLocalProtectedAttachmentIds,
+      onApplied: ({ changed }) => {
+        if (changed && !destroyed) handleSyncApplied();
+      },
+      onAccountSwitch: () => {
+        if (!destroyed) revokeAllObjectUrls();
+      },
+      onConflict: () => {
+        if (!destroyed) enterExternalConflict();
+      },
+    };
+    if (typeof sync === "function") {
+      syncEngine = sync(syncHost);
+    } else if (typeof sync === "object") {
+      syncEngine = createSyncEngine({ ...syncHost, ...sync });
+    } else {
+      syncEngine = createSyncEngine(syncHost);
+    }
+  }
   on(window, "storage", (event) => {
     if (event.key === "todo-projects" || event.key === null) {
-      externalConflict = true;
-      store.dismissUndo();
-      $("#toast").hidden = true;
-      storageError =
-        "Ledger changed in another tab. Export your current ledger if needed, then reload to use the latest data.";
-      warning();
-      if ($("#task-dialog").open) updateEditorAttachmentAvailability();
+      if (
+        syncEngine &&
+        event.key === "todo-projects" &&
+        typeof event.newValue === "string"
+      ) {
+        const verified = syncEngine.verifyExternalSyncWrite(event.newValue);
+        if (verified.verified) {
+          if (domainProjectsEqual(store.projects, verified.projects)) {
+            syncEngine.noteObservedLedger?.(verified.raw);
+            return;
+          }
+          if (!isTabDirty()) {
+            store.refreshExternal(verified.projects, { dismissUndo: true });
+            syncEngine.noteObservedLedger?.(verified.raw);
+            handleSyncApplied();
+            return;
+          }
+        }
+      }
+      enterExternalConflict();
     }
   });
   let currentDay = localDate(now());
@@ -1604,10 +1781,24 @@ export function mountApp({
       if (!ready && $("#task-dialog").open)
         updateEditorAttachmentAvailability();
       if (ready && !storageBlocked && !externalConflict) {
+        const getPreserveIds = () => {
+          if (syncEngine) return syncEngine.getProtectedAttachmentIds();
+          const outboxProtected = readOutboxProtectedAttachmentIds(effectiveStorage);
+          if (outboxProtected === null) return null;
+          const merged = collectLocalProtectedAttachmentIds();
+          for (const id of outboxProtected) merged.add(id);
+          return merged;
+        };
         await garbageCollectAttachments(attachmentStore, store.projects, {
           blocked: storageBlocked || externalConflict,
           preserveIds: editorPendingIds,
           now,
+          getProjects: () => store.projects,
+          getPreserveIds,
+          shouldSkip: () => destroyed || storageBlocked || externalConflict,
+          serializeDelete: syncEngine
+            ? (fn) => syncEngine.withWriteLock(fn)
+            : null,
         });
       }
     } catch {}
@@ -1616,10 +1807,12 @@ export function mountApp({
     store,
     state,
     attachments: attachmentStore,
+    sync: syncEngine,
     startupReady,
     draw,
     destroy() {
       destroyed = true;
+      syncEngine?.destroy();
       listeners.forEach((remove) => remove());
       pendingImport++;
       editorSessionToken += 1;
