@@ -531,7 +531,8 @@ SELECT set_config(
   true
 );
 -- Allow disposable SQL metadata DELETE checks on Storage releases with the delete guard trigger.
-SET LOCAL storage.allow_delete_operation = 'true';
+-- Live fix (Hans, 2026-11-26): storage.protect_delete() checks storage.allow_delete_query.
+SET LOCAL storage.allow_delete_query = 'true';
 
 DO $$
 DECLARE
@@ -913,7 +914,7 @@ $$;
 
 -- ============================================================================
 -- Step 4: Switch back to User A, confirm integrity, verify own table DELETEs are denied, and exercise own Storage delete
--- (storage.allow_delete_operation set in Step 3 is transaction-local and still applies here; O-03.)
+-- (storage.allow_delete_query set in Step 3 is transaction-local and still applies here; O-03.)
 -- ============================================================================
 SET LOCAL ROLE authenticated;
 SELECT set_config(

@@ -653,9 +653,9 @@ test("rls_check.sql is rollback-only, switches roles safely, and aligns notices 
 
   assert.ok(
     statements.some((s) =>
-      /^SET LOCAL storage\.allow_delete_operation = 'true'$/i.test(s),
+      /^SET LOCAL storage\.allow_delete_query = 'true'$/i.test(s),
     ),
-    "expected transaction-local storage.allow_delete_operation guard toggle",
+    "expected transaction-local storage.allow_delete_query guard toggle",
   );
 
   assert.doesNotMatch(
