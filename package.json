@@ -8,7 +8,7 @@
     "build": "webpack --mode production",
     "deploy": "git subtree push --prefix dist origin gh-pages",
     "test": "node --test",
-    "test:tz": "TZ=America/Los_Angeles node --test tests/domain.test.js tests/storage.test.js tests/store.test.js"
+    "test:tz": "TZ=America/Los_Angeles node --test tests/domain.test.js tests/calendar.test.js tests/storage.test.js tests/store.test.js"
   },
   "repository": {
     "type": "git",

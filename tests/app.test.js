@@ -552,3 +552,354 @@ test("rapid repeated capture submissions never duplicate the same entry", () => 
   assert.equal(all().length, 1);
   assert.equal(all()[0].title, "Capture this once");
 });
+
+const press = (target, key) => {
+  const event = new window.KeyboardEvent("keydown", {
+    key,
+    bubbles: true,
+    cancelable: true,
+  });
+  target.dispatchEvent(event);
+  return event;
+};
+
+test("Calendar entry points, count-free nav, month paging across Dec/Jan, This month, and return to Today", () => {
+  const data = fixture();
+  data[0].todos.push(
+    {
+      id: "dec-1",
+      title: "December stream",
+      description: "",
+      dueDate: "2026-12-02",
+      priority: "high",
+      completed: false,
+    },
+    {
+      id: "jan-1",
+      title: "New year kickoff",
+      description: "",
+      dueDate: "2027-01-05",
+      priority: "medium",
+      completed: false,
+    },
+  );
+  setup(data, { now: () => new Date(2026, 10, 26, 10) });
+
+  // Nav item in desktop sidebar & mobile drawer is count-free, placed after Upcoming
+  const desktopLinks = [...document.querySelectorAll("#desktop-sidebar .nav-link")];
+  assert.deepEqual(
+    desktopLinks.slice(0, 5).map((n) => n.dataset.view),
+    ["today", "upcoming", "calendar", "all", "completed"],
+  );
+  const calNav = $('#desktop-sidebar [data-view="calendar"]');
+  assert.equal(calNav.querySelector(".nav-count"), null);
+
+  // Reachable from week-strip Calendar button
+  click('#week [data-view="calendar"]');
+  assert.equal(app.state.view, "calendar");
+  assert.equal($("#view-title").textContent, "Calendar");
+  assert.match($("#calendar-month").textContent, /November 2026/);
+  assert.equal($("#calendar").hidden, false);
+  assert.equal($("#week").hidden, true);
+  assert.equal($("#daily-brief").hidden, true);
+  assert.equal($("#filter-due").disabled, true);
+  assert.match($("#filter-due-label").textContent, /unavailable/i);
+  assert.equal(
+    $('#desktop-sidebar [data-view="calendar"]').getAttribute("aria-current"),
+    "page",
+  );
+
+  // Page forward to December 2026 and January 2027, then back
+  click('#calendar [data-action="next-month"]');
+  assert.match($("#calendar-month").textContent, /December 2026/);
+  assert.match($('#calendar-grid [data-day="2026-12-02"]').textContent, /December stream/);
+  click('#calendar [data-action="next-month"]');
+  assert.match($("#calendar-month").textContent, /January 2027/);
+  assert.match($('#calendar-grid [data-day="2027-01-05"]').textContent, /New year kickoff/);
+  click('#calendar [data-action="previous-month"]');
+  assert.match($("#calendar-month").textContent, /December 2026/);
+
+  // Selecting a trailing neighbouring-month day switches calendarMonth
+  click('#calendar-grid [data-day="2027-01-01"]');
+  assert.match($("#calendar-month").textContent, /January 2027/);
+  assert.equal(app.state.day, "2027-01-01");
+  assert.equal(
+    $('#calendar-grid [data-day="2027-01-01"]').getAttribute("aria-pressed"),
+    "true",
+  );
+
+  // This month returns to November 2026 and clears selection
+  click('#calendar [data-action="this-month"]');
+  assert.match($("#calendar-month").textContent, /November 2026/);
+  assert.equal(app.state.day, "");
+  assert.equal($("#calendar-day-heading").hidden, true);
+  assert.equal($("#capture-date").value, "2026-11-26");
+
+  // Leaving Calendar restores Today and week strip, re-enables due filter
+  click('#desktop-sidebar [data-view="today"]');
+  assert.equal($("#view-title").textContent, "Today");
+  assert.equal($("#calendar").hidden, true);
+  assert.equal($("#week").hidden, false);
+  assert.equal($("#daily-brief").hidden, false);
+  assert.equal($("#filter-due").disabled, false);
+  assert.equal($("#filter-due-label").textContent, "Due date");
+
+  // Reachable from mobile drawer too
+  click('[data-action="navigation"]');
+  click('#mobile-sidebar [data-view="calendar"]');
+  assert.equal(app.state.view, "calendar");
+  assert.equal($("#navigation-dialog").open, false);
+});
+
+test("Calendar briefs, details, complete + Undo, edit date move, empty day, capture, and filters", () => {
+  const data = [
+    {
+      id: "p1",
+      name: "Stream",
+      todos: [
+        {
+          id: "t-low",
+          title: "Check lights",
+          description: "Warm key light",
+          dueDate: "2026-11-26",
+          priority: "low",
+          completed: false,
+        },
+        {
+          id: "t-high",
+          title: "<img src=x onerror=alert(1)>",
+          description: "Safety check",
+          dueDate: "2026-11-26",
+          priority: "high",
+          completed: false,
+        },
+        {
+          id: "t-med",
+          title: "Soundcheck",
+          description: "",
+          dueDate: "2026-11-26",
+          priority: "medium",
+          completed: false,
+        },
+        {
+          id: "t-done",
+          title: "Schedule tweet",
+          description: "",
+          dueDate: "2026-11-26",
+          priority: "high",
+          completed: true,
+        },
+        {
+          id: "t-extra",
+          title: "Extra task",
+          description: "",
+          dueDate: "2026-11-26",
+          priority: "low",
+          completed: false,
+        },
+        {
+          id: "t-undated",
+          title: "Someday idea",
+          description: "",
+          dueDate: "",
+          priority: "medium",
+          completed: false,
+        },
+      ],
+    },
+    { id: "p2", name: "Personal", todos: [] },
+  ];
+  setup(data, { now: () => new Date(2026, 10, 26, 10) });
+  click('#desktop-sidebar [data-view="calendar"]');
+
+  const nov26 = $('#calendar-grid [data-day="2026-11-26"]');
+  assert.equal(nov26.getAttribute("aria-current"), "date");
+  assert.equal(
+    nov26.getAttribute("aria-label"),
+    "Thursday, November 26, 2026: 4 open, 1 done",
+  );
+  assert.equal(nov26.querySelector("img"), null);
+  const briefTitles = [...nov26.querySelectorAll(".calendar-item")].map(
+    (el) => el.textContent,
+  );
+  assert.deepEqual(briefTitles, [
+    "<img src=x onerror=alert(1)>",
+    "Soundcheck",
+    "Check lights",
+  ]);
+  assert.equal(nov26.querySelector(".calendar-more").textContent, "+2 more");
+
+  // Select Nov 26: shows full details (open first, completed last)
+  click('#calendar-grid [data-day="2026-11-26"]');
+  assert.equal($("#calendar-day-heading").textContent, "Thursday, November 26, 2026");
+  const detailIds = [...document.querySelectorAll("#tasks .task-row")].map(
+    (r) => r.dataset.taskId,
+  );
+  assert.deepEqual(detailIds, ["t-high", "t-med", "t-low", "t-extra", "t-done"]);
+
+  // Complete a task from details: grid + details update, selection & focus stay, Undo restores
+  click('#tasks [data-task-id="t-med"][data-action="toggle"]');
+  assert.equal(app.state.day, "2026-11-26");
+  assert.equal(document.activeElement.dataset.taskId, "t-med");
+  assert.equal(document.activeElement.dataset.action, "toggle");
+  assert.equal(
+    $('#calendar-grid [data-day="2026-11-26"]').getAttribute("aria-label"),
+    "Thursday, November 26, 2026: 3 open, 2 done",
+  );
+  click("#undo");
+  assert.equal(
+    $('#calendar-grid [data-day="2026-11-26"]').getAttribute("aria-label"),
+    "Thursday, November 26, 2026: 4 open, 1 done",
+  );
+
+  // Move a task to Nov 27 via edit dialog: leaves Nov 26 details, appears on Nov 27
+  click('#tasks [data-task-id="t-extra"][data-action="edit"]');
+  $("#edit-date").value = "2026-11-27";
+  submit("#task-form");
+  assert.equal(document.querySelectorAll("#tasks .task-row").length, 4);
+  assert.match($('#calendar-grid [data-day="2026-11-27"]').textContent, /Extra task/);
+
+  // Empty day shows "Nothing due this day." and capture adds right onto it
+  click('#calendar-grid [data-day="2026-11-28"]');
+  assert.equal(
+    $('#calendar-grid [data-day="2026-11-28"]').getAttribute("aria-label"),
+    "Saturday, November 28, 2026: no tasks",
+  );
+  assert.match($("#tasks").textContent, /Nothing due this day\./);
+  assert.equal($("#capture-date").value, "2026-11-28");
+  input("#capture-title", "Saturday setup");
+  submit("#capture-form");
+  assert.match($('#calendar-grid [data-day="2026-11-28"]').textContent, /Saturday setup/);
+  assert.match($("#tasks").textContent, /Saturday setup/);
+
+  // Search with no matches narrows briefs and shows filtered empty state with Clear filters
+  input("#search", "nonexistent-xyz");
+  assert.equal(document.querySelectorAll("#calendar-grid .calendar-item").length, 0);
+  assert.match($("#tasks").textContent, /Nothing matches/);
+  assert.ok($('#tasks [data-action="clear-filters"]'));
+  click('#tasks [data-action="clear-filters"]');
+  assert.equal(app.state.day, "2026-11-28");
+  assert.match($("#tasks").textContent, /Saturday setup/);
+});
+
+test("Calendar keyboard roving tabindex, arrows, Home/End, PageUp/PageDown clamping and month crossing", () => {
+  setup(fixture(), { now: () => new Date(2026, 0, 31, 10) }); // Jan 31, 2026 (Saturday)
+  click('#desktop-sidebar [data-view="calendar"]');
+
+  // Exactly one tab stop in the grid, starting on today
+  const tabStops = document.querySelectorAll('#calendar-grid [tabindex="0"]');
+  assert.equal(tabStops.length, 1);
+  assert.equal(tabStops[0].dataset.day, "2026-01-31");
+
+  tabStops[0].focus();
+  // Home jumps to Sunday of that week (Jan 25)
+  press(document.activeElement, "Home");
+  assert.equal(document.activeElement.dataset.day, "2026-01-25");
+  assert.equal(document.querySelectorAll('#calendar-grid [tabindex="0"]').length, 1);
+
+  // End jumps back to Saturday (Jan 31)
+  press(document.activeElement, "End");
+  assert.equal(document.activeElement.dataset.day, "2026-01-31");
+
+  // PageDown from Jan 31 clamps to Feb 28 and keeps focus
+  press(document.activeElement, "PageDown");
+  assert.match($("#calendar-month").textContent, /February 2026/);
+  assert.equal(document.activeElement.dataset.day, "2026-02-28");
+
+  // ArrowRight crosses month edge into March 2026 and focuses Mar 1
+  press(document.activeElement, "ArrowRight");
+  assert.match($("#calendar-month").textContent, /March 2026/);
+  assert.equal(document.activeElement.dataset.day, "2026-03-01");
+
+  // ArrowDown moves +7 days, ArrowUp -7, ArrowLeft crosses back to Feb 28
+  press(document.activeElement, "ArrowDown");
+  assert.equal(document.activeElement.dataset.day, "2026-03-08");
+  press(document.activeElement, "ArrowUp");
+  assert.equal(document.activeElement.dataset.day, "2026-03-01");
+  press(document.activeElement, "ArrowLeft");
+  assert.match($("#calendar-month").textContent, /February 2026/);
+  assert.equal(document.activeElement.dataset.day, "2026-02-28");
+
+  // PageUp returns to January 2026 on Jan 28
+  press(document.activeElement, "PageUp");
+  assert.match($("#calendar-month").textContent, /January 2026/);
+  assert.equal(document.activeElement.dataset.day, "2026-01-28");
+
+  // Space selects the focused day
+  press(document.activeElement, " ");
+  assert.equal(app.state.day, "2026-01-28");
+  assert.equal(document.activeElement.getAttribute("aria-pressed"), "true");
+  assert.equal($("#calendar-day-heading").textContent, "Wednesday, January 28, 2026");
+
+  // Global shortcut N still works from calendar day button
+  press(document.activeElement, "n");
+  assert.equal(document.activeElement.id, "capture-title");
+});
+
+test("Calendar midnight rollover moves auto month to new month and preserves browsed month or selected day", () => {
+  let clock = new Date(2026, 10, 30, 23, 59); // Nov 30, 2026
+  setup(fixture(), { now: () => clock });
+  click('#desktop-sidebar [data-view="calendar"]');
+  assert.match($("#calendar-month").textContent, /November 2026/);
+  assert.equal($("#calendar-grid .is-today").dataset.day, "2026-11-30");
+
+  // Auto mode (calendarMonth unset): midnight rolls to Dec 2026 and Dec 1
+  clock = new Date(2026, 11, 1, 0, 1);
+  window.dispatchEvent(new window.Event("focus"));
+  assert.match($("#calendar-month").textContent, /December 2026/);
+  assert.equal($("#calendar-grid .is-today").dataset.day, "2026-12-01");
+  assert.equal($("#capture-date").value, "2026-12-01");
+
+  // Explicitly browsed month + selected day stay fixed across month-end rollover
+  click('#calendar-grid [data-day="2026-12-15"]');
+  click('#calendar [data-action="previous-month"]');
+  assert.match($("#calendar-month").textContent, /November 2026/);
+  assert.equal(app.state.day, "2026-12-15");
+
+  clock = new Date(2027, 0, 1, 0, 1);
+  document.dispatchEvent(new window.Event("visibilitychange"));
+  assert.match($("#calendar-month").textContent, /November 2026/);
+  assert.equal(app.state.day, "2026-12-15");
+  assert.equal($("#capture-date").value, "2026-12-15");
+
+  // Paging to Jan 2027 shows real today marker on Jan 1
+  click('#calendar [data-action="next-month"]');
+  click('#calendar [data-action="next-month"]');
+  assert.match($("#calendar-month").textContent, /January 2027/);
+  assert.equal($("#calendar-grid .is-today").dataset.day, "2027-01-01");
+});
+
+test("Calendar storage write failure while completing from details leaves grid unchanged", () => {
+  const data = [
+    {
+      id: "p1",
+      name: "Work",
+      todos: [
+        {
+          id: "t1",
+          title: "Persist me",
+          description: "",
+          dueDate: "2026-11-26",
+          priority: "high",
+          completed: false,
+        },
+      ],
+    },
+  ];
+  const storage = {
+    getItem: (key) => (key === "todo-projects" ? JSON.stringify(data) : null),
+    setItem: () => {
+      throw new Error("quota");
+    },
+  };
+  setup(undefined, { storage, now: () => new Date(2026, 10, 26, 10) });
+  click('#desktop-sidebar [data-view="calendar"]');
+  click('#calendar-grid [data-day="2026-11-26"]');
+  click('#tasks [data-task-id="t1"][data-action="toggle"]');
+  assert.equal(all()[0].completed, false);
+  assert.equal(
+    $('#calendar-grid [data-day="2026-11-26"]').getAttribute("aria-label"),
+    "Thursday, November 26, 2026: 1 open, 0 done",
+  );
+  assert.match($("#storage-warning").textContent, /could not save/);
+});

@@ -298,6 +298,10 @@ Rows use 16px vertical padding and a bottom rule. Completion uses a small outlin
 
 A week day is a native button with stacked weekday, serif numeral, and unbroken task count. Today uses moss text; an actively chosen day uses selected wash and ink with `aria-pressed`. Priority is text plus a small same-color dot, rather than a badge container.
 
+### Month Calendar
+
+The Calendar destination presents a Sunday–Saturday month grid (Sunday week start is assumed to match the paper-planner layout). A Spectral month-and-year heading sits beside quiet Previous month, This month, and Next month controls. Desktop day cells show the numeral and up to three single-line task titles (open first, completed struck through and muted) plus a "+N more" overflow count; below 720px, cells switch via CSS to a compact numeral and task-count badge. Today uses a moss numeral pill (`on-moss` text) and `aria-current="date"`; the selected day uses the selected wash with an inset moss border and `aria-pressed="true"`. Selected-day details render directly beneath the grid as ordinary ruled task rows.
+
 ### Protected Dialogs
 
 Editing, project management, import confirmation, settings, Focus, and mobile navigation use native `<dialog>` and `showModal()`. Ordinary dialogs are at most 580px wide with 24px padding and fit within viewport margins; Focus is at most 760px with 32px padding. A 14px radius and matching veil distinguish focused work. The phone drawer instead fills the viewport height, is square, and is at most 320px wide with a 40px opening to its side. Dialogs support Escape and close controls; app code tracks the opener and restores focus. Editing writes on submission, so Cancel can discard the draft. Focus presents project, task heading, metadata, notes, exit, and complete, without a decorative eyebrow.

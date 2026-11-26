@@ -1,6 +1,7 @@
 import {
   allTasks,
   dateStatus,
+  fullDate,
   localDate,
   prettyDate,
   sevenDays,
@@ -23,6 +24,8 @@ const paths = {
     "M12 3v2m0 14v2M3 12h2m14 0h2M5.6 5.6 7 7m10 10 1.4 1.4M5.6 18.4 7 17M17 7l1.4-1.4M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0Z",
   upcoming:
     "M7 3v4m10-4v4M4 10h16M5 5h14a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1Zm3 9h3m-3 3h6",
+  calendar:
+    "M7 3v4m10-4v4M4 9h16M5 5h14a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1Zm3 8h.01M12 13h.01M16 13h.01M8 17h.01M12 17h.01M16 17h.01",
   all: "M8 6h12M8 12h12M8 18h12M3 6h.01M3 12h.01M3 18h.01",
   completed: "m8 12 3 3 5-6M21 12a9 9 0 1 1-9-9",
   settings: "M4 7h16M4 17h16M9 4v6m6 4v6",
@@ -129,17 +132,17 @@ export function renderNavigation(container, projects, state, now = new Date()) {
   for (const [view, label] of Object.entries({
     today: "Today",
     upcoming: "Upcoming",
+    calendar: "Calendar",
     all: "All Tasks",
     completed: "Completed",
   })) {
     const button = actionButton("view", label, view, "nav-link");
     button.dataset.view = view;
-    if (state.view === view && !state.day)
+    if (state.view === view && (view === "calendar" || !state.day))
       button.setAttribute("aria-current", "page");
-    button.append(
-      el("span", "", label),
-      el("span", "nav-count", String(viewCounts[view])),
-    );
+    button.append(el("span", "", label));
+    if (Object.hasOwn(viewCounts, view))
+      button.append(el("span", "nav-count", String(viewCounts[view])));
     nav.append(button);
   }
   content.append(nav);
@@ -264,6 +267,121 @@ export function renderWeek(container, range, projects, selected, start, now) {
     if (day.date === focusedDay) button.focus({ preventScroll: true });
   });
 }
+
+const calendarWeekdays = [
+  ["Sun", "Sunday"],
+  ["Mon", "Monday"],
+  ["Tue", "Tuesday"],
+  ["Wed", "Wednesday"],
+  ["Thu", "Thursday"],
+  ["Fri", "Friday"],
+  ["Sat", "Saturday"],
+];
+
+export function renderCalendar(
+  container,
+  grid,
+  selected = "",
+  { compact = false, activeDay = "" } = {},
+) {
+  const focusedDay = container.contains(document.activeElement)
+    ? document.activeElement.dataset.day
+    : null;
+  const cells = grid.weeks.flat();
+  const hasDate = (iso) => Boolean(iso) && cells.some((c) => c.date === iso);
+  const tabStop = hasDate(activeDay)
+    ? activeDay
+    : hasDate(selected)
+      ? selected
+      : cells.find((c) => c.isToday)?.date ||
+        cells.find((c) => c.inMonth)?.date ||
+        cells[0]?.date ||
+        "";
+
+  const table = el("table", `calendar-table${compact ? " is-compact" : ""}`);
+  const thead = el("thead");
+  const headRow = el("tr");
+  for (const [short, full] of calendarWeekdays) {
+    const th = el("th");
+    th.scope = "col";
+    const abbr = el("abbr", "", short);
+    abbr.title = full;
+    th.append(abbr);
+    headRow.append(th);
+  }
+  thead.append(headRow);
+
+  const tbody = el("tbody");
+  for (const week of grid.weeks) {
+    const tr = el("tr");
+    for (const cell of week) {
+      const td = el("td", cell.inMonth ? "calendar-cell" : "calendar-cell is-outside");
+      const openCount = cell.open.length;
+      const doneCount = cell.done.length;
+      const total = openCount + doneCount;
+      const summary =
+        total === 0 ? "no tasks" : `${openCount} open, ${doneCount} done`;
+      const button = actionButton(
+        "calendar-day",
+        `${fullDate(cell.date)}: ${summary}`,
+        null,
+        "calendar-day",
+      );
+      button.dataset.day = cell.date;
+      button.tabIndex = cell.date === tabStop ? 0 : -1;
+      button.classList.toggle("is-outside", !cell.inMonth);
+      button.classList.toggle("is-today", cell.isToday);
+      button.classList.toggle("is-selected", cell.date === selected);
+      button.setAttribute("aria-pressed", String(cell.date === selected));
+      if (cell.isToday) button.setAttribute("aria-current", "date");
+
+      const numeral = el(
+        "span",
+        "calendar-numeral",
+        String(Number(cell.date.slice(-2))),
+      );
+      numeral.setAttribute("aria-hidden", "true");
+      button.append(numeral);
+
+      if (total > 0) {
+        const brief = el("span", "calendar-brief");
+        brief.setAttribute("aria-hidden", "true");
+        const allRows = [...cell.open, ...cell.done];
+        for (const { todo } of allRows.slice(0, 3)) {
+          brief.append(
+            el(
+              "span",
+              `calendar-item${todo.completed ? " is-completed" : ""}`,
+              todo.title,
+            ),
+          );
+        }
+        if (allRows.length > 3) {
+          brief.append(
+            el("span", "calendar-more", `+${allRows.length - 3} more`),
+          );
+        }
+        const count = el("span", "calendar-count", String(total));
+        count.setAttribute("aria-hidden", "true");
+        button.append(brief, count);
+      }
+
+      td.append(button);
+      tr.append(td);
+    }
+    tbody.append(tr);
+  }
+  table.append(thead, tbody);
+  container.replaceChildren(table);
+
+  if (focusedDay) {
+    const next =
+      container.querySelector(`[data-day="${focusedDay}"]`) ||
+      container.querySelector('[tabindex="0"]');
+    next?.focus({ preventScroll: true });
+  }
+}
+
 export function renderTasks(
   container,
   rows,
@@ -277,26 +395,39 @@ export function renderTasks(
     const symbol = el("div", "empty-symbol");
     symbol.append(icon("completed"));
     const filtered =
-      state.query ||
-      state.priority ||
-      state.status ||
-      state.filterProject ||
-      state.due ||
-      state.day;
+      state.view === "calendar"
+        ? Boolean(
+            state.query ||
+              state.priority ||
+              state.status ||
+              state.filterProject,
+          )
+        : Boolean(
+            state.query ||
+              state.priority ||
+              state.status ||
+              state.filterProject ||
+              state.due ||
+              state.day,
+          );
     const title = filtered
       ? "Nothing matches. A little room to reset."
-      : state.view === "today"
-        ? "A clear page for today."
-        : state.view === "completed"
-          ? "Good things take a first step."
-          : "A little space for what’s next.";
+      : state.view === "calendar" && state.day
+        ? "Nothing due this day."
+        : state.view === "today"
+          ? "A clear page for today."
+          : state.view === "completed"
+            ? "Good things take a first step."
+            : "A little space for what’s next.";
     const copy = filtered
       ? "Try another search or clear your filters to see more of your ledger."
-      : state.view === "today"
-        ? "No tasks due today or overdue. Capture a thought, or find your next step in All Tasks."
-        : state.view === "completed"
-          ? "Your completed tasks will be kept here. You can reopen them whenever you need."
-          : "Add your first task. A title is all you need to begin.";
+      : state.view === "calendar" && state.day
+        ? "Capture a task above to add it to this day."
+        : state.view === "today"
+          ? "No tasks due today or overdue. Capture a thought, or find your next step in All Tasks."
+          : state.view === "completed"
+            ? "Your completed tasks will be kept here. You can reopen them whenever you need."
+            : "Add your first task. A title is all you need to begin.";
     const button = actionButton(
       filtered ? "clear-filters" : "new-task",
       filtered ? "Clear filters" : "Add a task",

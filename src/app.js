@@ -18,15 +18,23 @@ import { createStore } from "./store.js";
 import {
   allTasks,
   dateStatus,
+  fullDate,
   localDate,
+  monthGrid,
+  monthLabel,
   prettyDate,
   selectTasks,
+  shiftDay,
+  shiftDayByMonth,
+  shiftMonth,
+  weekEdge,
 } from "./views.js";
 import {
   el,
   fillProjects,
   hydrateIcons,
   renderBrief,
+  renderCalendar,
   renderNavigation,
   renderTasks,
   renderWeek,
@@ -65,7 +73,10 @@ export function mountApp({ storage, now = () => new Date() } = {}) {
     storageError = initial.error;
   let pendingImport = 0;
   let weekStart = null;
+  let calendarMonth = null;
+  let calendarActiveDay = null;
   let captureDateIsDefault = true;
+  const activeCalendarMonth = () => calendarMonth ?? localDate(now()).slice(0, 7);
   const returnFocus = new WeakMap();
   const findTask = (id) =>
     allTasks(store.projects).find(({ todo }) => todo.id === id);
@@ -175,11 +186,14 @@ export function mountApp({ storage, now = () => new Date() } = {}) {
   function navigate(view, projectId) {
     state.view = view;
     weekStart = null;
+    calendarMonth = null;
+    calendarActiveDay = null;
     $("#week-days").scrollLeft = 0;
     if (projectId) state.projectId = projectId;
     resetFilters();
     expanded.clear();
-    $("#capture-date").value = view === "today" ? localDate(now()) : "";
+    $("#capture-date").value =
+      view === "today" || view === "calendar" ? localDate(now()) : "";
     captureDateIsDefault = true;
     fillProjects($("#capture-project"), store.projects, activeProject().id);
     const drawer = $("#navigation-dialog");
@@ -187,6 +201,17 @@ export function mountApp({ storage, now = () => new Date() } = {}) {
     draw();
     $("#view-title").setAttribute("tabindex", "-1");
     $("#view-title").focus();
+  }
+  function selectCalendarDay(iso) {
+    state.day = iso;
+    calendarActiveDay = iso;
+    if (iso.slice(0, 7) !== activeCalendarMonth())
+      calendarMonth = iso.slice(0, 7);
+    $("#capture-date").value = iso;
+    captureDateIsDefault = true;
+    draw();
+    const selected = $(`#calendar-grid [data-day="${iso}"]`);
+    selected?.focus({ preventScroll: true });
   }
   function drawWeek() {
     const today = now();
@@ -197,34 +222,47 @@ export function mountApp({ storage, now = () => new Date() } = {}) {
       state.projectId = store.projects[0].id;
     renderNavigation($("#desktop-sidebar"), store.projects, state, now());
     renderNavigation($("#mobile-sidebar"), store.projects, state, now());
+    const isCalendar = state.view === "calendar";
     const title = {
       today: "Today",
       upcoming: "Upcoming",
+      calendar: "Calendar",
       all: "All Tasks",
       completed: "Completed",
       project: activeProject().name,
     }[state.view];
-    $("#view-title").textContent = state.day ? prettyDate(state.day) : title;
+    $("#view-title").textContent =
+      state.day && !isCalendar ? prettyDate(state.day) : title;
     const project = activeProject(),
       projectDone = project.todos.filter((todo) => todo.completed).length;
     const summary = {
       today: "A fresh page. A clear next step.",
       upcoming: "A little perspective on what lies ahead.",
+      calendar: "A month at a glance.",
       all: "Everything you’ve set your mind to.",
       completed: "Finished, filed, and off your mind.",
       project: `${project.todos.length - projectDone} remaining · ${projectDone} completed${project.todos.length ? ` · ${Math.round((projectDone / project.todos.length) * 100)}% complete` : ""}`,
     };
-    $("#view-summary").textContent = state.day
-      ? "Open tasks due on this day, across your projects."
-      : summary[state.view];
+    $("#view-summary").textContent =
+      state.day && !isCalendar
+        ? "Open tasks due on this day, across your projects."
+        : summary[state.view];
     $("#project-actions").hidden = state.view !== "project";
     $("#daily-brief").hidden = state.view !== "today" || Boolean(state.day);
     if (!$("#daily-brief").hidden)
       renderBrief($("#daily-brief"), store.projects, now());
     $("#week").hidden =
-      !["today", "upcoming"].includes(state.view) && !state.day;
+      isCalendar || (!["today", "upcoming"].includes(state.view) && !state.day);
     if (!$("#week").hidden)
       drawWeek();
+    $("#calendar").hidden = !isCalendar;
+    $("#filter-due").disabled = isCalendar;
+    $("#filter-due-label").textContent = isCalendar
+      ? "Due date (unavailable — grid is the date axis)"
+      : "Due date";
+    $("#clear-day").textContent = isCalendar
+      ? "Clear selection"
+      : "Show full view";
     fillProjects(
       $("#capture-project"),
       store.projects,
@@ -245,6 +283,77 @@ export function mountApp({ storage, now = () => new Date() } = {}) {
     warning();
   }
   function renderResults() {
+    const today = localDate(now());
+    if (state.view === "calendar") {
+      const filterOptions = {
+        projectId: state.filterProject,
+        query: state.query,
+        priority: state.priority,
+        status: state.status,
+      };
+      const grid = monthGrid(
+        store.projects,
+        activeCalendarMonth(),
+        filterOptions,
+        today,
+      );
+      const heading = monthLabel(grid.month);
+      if ($("#calendar-month").textContent !== heading)
+        $("#calendar-month").textContent = heading;
+      renderCalendar($("#calendar-grid"), grid, state.day, {
+        activeDay: calendarActiveDay || "",
+      });
+      const count = [
+        state.priority,
+        state.status,
+        state.filterProject,
+      ].filter(Boolean).length;
+      $("#filter-count").textContent = count ? String(count) : "";
+      $("#filter-toggle").setAttribute(
+        "aria-label",
+        `Filters${count ? `, ${count} active` : ""}`,
+      );
+      const hasFilters = Boolean(
+        state.query || state.priority || state.status || state.filterProject,
+      );
+      if (state.day) {
+        let cell = grid.weeks.flat().find((c) => c.date === state.day);
+        if (!cell) {
+          const dayGrid = monthGrid(
+            store.projects,
+            state.day.slice(0, 7),
+            filterOptions,
+            today,
+          );
+          cell = dayGrid.weeks.flat().find((c) => c.date === state.day);
+        }
+        const rows = cell ? [...cell.open, ...cell.done] : [];
+        $("#calendar-day-heading").textContent = fullDate(state.day);
+        $("#calendar-day-heading").hidden = false;
+        renderTasks($("#tasks"), rows, state, expanded, today);
+        $("#clear-day").hidden = false;
+        $("#result-count").textContent =
+          `${rows.length} ${rows.length === 1 ? "task" : "tasks"}${state.query ? " matching your search" : " on this day"}`;
+      } else {
+        $("#calendar-day-heading").hidden = true;
+        $("#clear-day").hidden = true;
+        const monthTotal = grid.weeks
+          .flat()
+          .filter((c) => c.inMonth)
+          .reduce((sum, c) => sum + c.open.length + c.done.length, 0);
+        if (hasFilters && monthTotal === 0) {
+          renderTasks($("#tasks"), [], state, expanded, today);
+          $("#result-count").textContent =
+            `0 tasks${state.query ? " matching your search" : " matching filters"}`;
+        } else {
+          $("#tasks").replaceChildren();
+          $("#result-count").textContent =
+            `${monthTotal} ${monthTotal === 1 ? "task" : "tasks"} in ${heading} · Select a day for details`;
+        }
+      }
+      return;
+    }
+    $("#calendar-day-heading").hidden = true;
     const matching = selectTasks(
       store.projects,
       {
@@ -253,14 +362,14 @@ export function mountApp({ storage, now = () => new Date() } = {}) {
           state.view === "project" ? state.projectId : state.filterProject,
         status: state.status,
       },
-      localDate(now()),
+      today,
     );
     const rows = matching.filter(
       ({ todo, project }) =>
         (!state.day || !todo.completed) &&
         (!state.filterProject || project.id === state.filterProject),
     );
-    renderTasks($("#tasks"), rows, state, expanded, localDate(now()));
+    renderTasks($("#tasks"), rows, state, expanded, today);
     const count = [
       state.priority,
       state.status,
@@ -424,12 +533,32 @@ export function mountApp({ storage, now = () => new Date() } = {}) {
             );
           },
         );
+      } else if (action === "previous-month" || action === "next-month") {
+        calendarMonth = shiftMonth(
+          activeCalendarMonth(),
+          action === "next-month" ? 1 : -1,
+        );
+        calendarActiveDay = null;
+        renderResults();
+      } else if (action === "this-month") {
+        calendarMonth = null;
+        state.day = "";
+        calendarActiveDay = null;
+        if (captureDateIsDefault) $("#capture-date").value = localDate(now());
+        captureContext();
+        renderResults();
+      } else if (action === "calendar-day") {
+        selectCalendarDay(button.dataset.day);
       } else if (action === "clear-filters") {
+        const keepDay = state.view === "calendar" ? state.day : "";
         resetFilters();
+        state.day = keepDay;
         draw();
         $("#search").focus();
       } else if (action === "clear-day") {
         state.day = "";
+        if (state.view === "calendar" && captureDateIsDefault)
+          $("#capture-date").value = localDate(now());
         draw();
       } else if (action === "day") {
         state.day = button.dataset.day;
@@ -490,11 +619,17 @@ export function mountApp({ storage, now = () => new Date() } = {}) {
         state.query ||
         state.priority ||
         state.status ||
-        state.due ||
+        (state.view !== "calendar" && state.due) ||
+        (state.view === "calendar" && !todo.dueDate) ||
+        (state.view === "calendar" &&
+          state.filterProject &&
+          project.id !== state.filterProject) ||
         (state.view === "upcoming" &&
-          dateStatus(todo.dueDate) !== "upcoming") ||
+          dateStatus(todo.dueDate, false, localDate(now())) !== "upcoming") ||
         (state.view === "today" &&
-          !["overdue", "today"].includes(dateStatus(todo.dueDate)))
+          !["overdue", "today"].includes(
+            dateStatus(todo.dueDate, false, localDate(now())),
+          ))
       )
         notify("Task added. Find it in All Tasks or its project.");
     } catch (err) {
@@ -621,6 +756,52 @@ export function mountApp({ storage, now = () => new Date() } = {}) {
       }
     });
   });
+  on($("#calendar-grid"), "keydown", (event) => {
+    const dayButton = event.target.closest('[data-action="calendar-day"]');
+    if (
+      !dayButton ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.shiftKey
+    )
+      return;
+    const current = dayButton.dataset.day;
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      selectCalendarDay(current);
+      return;
+    }
+    const moves = {
+      ArrowLeft: () => shiftDay(current, -1),
+      ArrowRight: () => shiftDay(current, 1),
+      ArrowUp: () => shiftDay(current, -7),
+      ArrowDown: () => shiftDay(current, 7),
+      Home: () => weekEdge(current, false),
+      End: () => weekEdge(current, true),
+      PageUp: () => shiftDayByMonth(current, -1),
+      PageDown: () => shiftDayByMonth(current, 1),
+    };
+    const move = moves[event.key];
+    if (!move) return;
+    event.preventDefault();
+    const target = move();
+    calendarActiveDay = target;
+    const targetMonth = target.slice(0, 7);
+    if (targetMonth !== activeCalendarMonth()) {
+      calendarMonth = targetMonth;
+      renderResults();
+    } else {
+      $("#calendar-grid")
+        .querySelectorAll('[data-action="calendar-day"][tabindex="0"]')
+        .forEach((node) => {
+          node.tabIndex = -1;
+        });
+      const next = $(`#calendar-grid [data-day="${target}"]`);
+      if (next) next.tabIndex = 0;
+    }
+    $(`#calendar-grid [data-day="${target}"]`)?.focus();
+  });
   on(document, "keydown", (event) => {
     if (
       event.defaultPrevented ||
@@ -704,6 +885,8 @@ export function mountApp({ storage, now = () => new Date() } = {}) {
           store.replace(projects);
           storageError = null;
           state.projectId = store.projects[0].id;
+          calendarMonth = null;
+          calendarActiveDay = null;
           resetFilters();
           state.view = "all";
           draw();
@@ -727,9 +910,16 @@ export function mountApp({ storage, now = () => new Date() } = {}) {
   });
   let currentDay = localDate(now());
   const refreshDay = () => {
-    if (currentDay !== localDate(now())) {
-      currentDay = localDate(now());
-      if (captureDateIsDefault && state.view === "today" && !state.day)
+    const nextDay = localDate(now());
+    if (currentDay !== nextDay) {
+      const monthChanged = currentDay.slice(0, 7) !== nextDay.slice(0, 7);
+      currentDay = nextDay;
+      if (calendarMonth === null && monthChanged) calendarActiveDay = null;
+      if (
+        captureDateIsDefault &&
+        (state.view === "today" || state.view === "calendar") &&
+        !state.day
+      )
         $("#capture-date").value = currentDay;
       $("#current-date").textContent = now().toLocaleDateString(undefined, {
         weekday: "long",

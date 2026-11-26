@@ -96,7 +96,10 @@
           >
             <div class="week-header">
               <span id="week-range" aria-live="polite" aria-atomic="true"></span>
-              <button type="button" class="quiet week-today" data-action="view" data-view="today">Today</button>
+              <div class="week-header-actions">
+                <button type="button" class="quiet week-today" data-action="view" data-view="today">Today</button>
+                <button type="button" class="quiet week-today" data-action="view" data-view="calendar">Calendar</button>
+              </div>
             </div>
             <div class="week-strip">
               <button type="button" class="quiet icon-button week-arrow" data-action="previous-week" aria-label="Previous week">‹</button>
@@ -205,7 +208,7 @@
               </select></label
             >
             <label
-              >Due date<select id="filter-due">
+              ><span id="filter-due-label">Due date</span><select id="filter-due">
                 <option value="">Any date</option>
                 <option value="overdue">Overdue</option>
                 <option value="today">Today</option>
@@ -221,6 +224,48 @@
               Clear all
             </button>
           </form>
+          <section
+            id="calendar"
+            class="calendar"
+            aria-labelledby="calendar-month"
+            hidden
+          >
+            <div class="calendar-header">
+              <h2
+                id="calendar-month"
+                class="calendar-month"
+                aria-live="polite"
+                aria-atomic="true"
+              ></h2>
+              <div class="calendar-controls">
+                <button
+                  type="button"
+                  class="button quiet icon-button calendar-arrow"
+                  data-action="previous-month"
+                  aria-label="Previous month"
+                >
+                  ‹
+                </button>
+                <button
+                  type="button"
+                  class="button quiet calendar-today"
+                  data-action="this-month"
+                >
+                  This month
+                </button>
+                <button
+                  type="button"
+                  class="button quiet icon-button calendar-arrow"
+                  data-action="next-month"
+                  aria-label="Next month"
+                >
+                  ›
+                </button>
+              </div>
+            </div>
+            <div id="calendar-grid" class="calendar-grid"></div>
+          </section>
+          <h2 id="calendar-day-heading" class="calendar-day-heading" hidden></h2>
           <div class="results-line">
             <p id="result-count" role="status"></p>
             <button
