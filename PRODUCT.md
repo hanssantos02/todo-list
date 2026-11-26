@@ -13,6 +13,8 @@ A calm personal productivity workspace: capture immediately, see what matters to
 ## Operating Context
 A local-first browser application with no accounts or backend. The same work must remain usable on desktop, tablet, and mobile.
 
+2026-11-26 update (Hans): a streamer will use Ledger daily. Planned additions in `docs/FEATURES.md`: theme picker with Pink, week-strip arrows, month calendar, image attachments, and optional sign-in with Supabase sync between PC and phone (F005). The app stays local-first and fully usable signed out.
+
 ## Capabilities and Constraints
 Preserve vanilla JavaScript ES modules, Webpack, date-fns, existing project/task IDs, project.todos arrays, and the todo-projects localStorage key. Ship full editing, smart views, combined search/filter/sort, project management, reversible destructive actions, theme preferences, keyboard shortcuts, and validated JSON backup/restore. The user confirmed Daily Brief, seven-day overview, and lightweight Focus Mode. Subtasks, recurrence, reminders, drag-and-drop, and PWA work are deferred. No publishing or PR without explicit authorization.
 

@@ -11,22 +11,24 @@
       content="A quiet space for your tasks, projects, and the day ahead. Kept locally in your browser."
     />
     <title>Ledger — a quiet todo</title>
+    <style>
+      html { background: #f6f1e7; color-scheme: light; }
+      html[data-theme="dark"] { background: #211f1b; color-scheme: dark; }
+      html[data-theme="pink"] { background: #fff1f4; }
+    </style>
     <script>
-      try {
-        var p = localStorage.getItem("ledger-theme");
+      (() => {
+        let preference;
+        try {
+          preference = localStorage.getItem("ledger-theme");
+        } catch {}
         document.documentElement.dataset.theme =
-          p === "dark" || p === "light"
-            ? p
+          ["light", "dark", "pink"].includes(preference)
+            ? preference
             : matchMedia("(prefers-color-scheme: dark)").matches
               ? "dark"
               : "light";
-      } catch {
-        document.documentElement.dataset.theme = matchMedia(
-          "(prefers-color-scheme: dark)",
-        ).matches
-          ? "dark"
-          : "light";
-      }
+      })();
     </script>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -340,15 +342,31 @@
         ></button>
       </div>
       <section class="settings-section">
-        <h3>Appearance</h3>
-        <p>The same quiet workspace, in your light.</p>
-        <label
-          >Theme<select id="theme">
-            <option value="system">System preference</option>
-            <option value="light">Light</option>
-            <option value="dark">Dark</option>
-          </select></label
-        >
+        <fieldset id="theme" class="theme-picker">
+          <legend>Theme</legend>
+          <div class="theme-options">
+            <label>
+              <input type="radio" name="theme" value="system" checked />
+              <span class="theme-swatch" aria-hidden="true"></span>
+              System
+            </label>
+            <label>
+              <input type="radio" name="theme" value="light" />
+              <span class="theme-swatch" aria-hidden="true"></span>
+              Light
+            </label>
+            <label>
+              <input type="radio" name="theme" value="dark" />
+              <span class="theme-swatch" aria-hidden="true"></span>
+              Dark
+            </label>
+            <label>
+              <input type="radio" name="theme" value="pink" />
+              <span class="theme-swatch" aria-hidden="true"></span>
+              Pink
+            </label>
+          </div>
+        </fieldset>
       </section>
       <section class="settings-section">
         <h3>Your data, in your hands</h3>

@@ -644,16 +644,16 @@ export function mountApp({ storage, now = () => new Date() } = {}) {
     theme =
       (storage ?? window.localStorage).getItem("ledger-theme") || "system";
   } catch {}
-  if (!["system", "light", "dark"].includes(theme)) theme = "system";
+  if (!["system", "light", "dark", "pink"].includes(theme)) theme = "system";
   const applyTheme = () => {
     document.documentElement.dataset.theme =
       theme === "system" ? (system.matches ? "dark" : "light") : theme;
   };
-  $("#theme").value = theme;
+  $(`#theme input[value="${theme}"]`).checked = true;
   applyTheme();
   on(system, "change", applyTheme);
-  on($("#theme"), "change", () => {
-    theme = $("#theme").value;
+  on($("#theme"), "change", (event) => {
+    theme = event.target.value;
     applyTheme();
     try {
       (storage ?? window.localStorage).setItem("ledger-theme", theme);

@@ -21,8 +21,8 @@ function setup(data, options = {}) {
   globalThis.window = dom.window;
   globalThis.document = dom.window.document;
   globalThis.FormData = dom.window.FormData;
-  dom.window.matchMedia = () =>
-    Object.assign(new dom.window.EventTarget(), { matches: false });
+  const system = Object.assign(new dom.window.EventTarget(), { matches: false });
+  dom.window.matchMedia = () => system;
   dom.window.Element.prototype.scrollIntoView = function () {};
   dom.window.HTMLDialogElement.prototype.showModal = function () {
     this.open = true;
@@ -240,13 +240,67 @@ test("shortcuts respect editable targets, and theme choice persists across a rem
     }),
   );
   assert.equal(document.activeElement.id, "search");
-  change("#theme", "dark");
-  assert.equal(document.documentElement.dataset.theme, "dark");
-  assert.equal(window.localStorage.getItem("ledger-theme"), "dark");
+  click('#theme input[value="pink"]');
+  assert.equal(document.documentElement.dataset.theme, "pink");
+  assert.equal(window.localStorage.getItem("ledger-theme"), "pink");
   app.destroy();
   app = mountApp({ storage: dom.window.localStorage, now: () => fixed });
-  assert.equal(document.documentElement.dataset.theme, "dark");
+  assert.equal(document.documentElement.dataset.theme, "pink");
+  assert.equal($("#theme input:checked").value, "pink");
 });
+
+test("head and mounted app resolve stored and unavailable preferences", () => {
+  setup();
+  const headScript = $("head script").textContent;
+  const resolveHead = new Function("localStorage", "matchMedia", "document", headScript);
+  const system = window.matchMedia();
+  for (const dark of [false, true]) {
+    for (const preference of ["light", "dark", "pink", "system", "invalid", null, undefined]) {
+      app.destroy();
+      system.matches = dark;
+      const storage = {
+        getItem(key) {
+          if (key !== "ledger-theme") return null;
+          if (preference === undefined) throw new Error("Read denied");
+          return preference;
+        },
+      };
+      const explicit = ["light", "dark", "pink"].includes(preference);
+      const expected = explicit ? preference : dark ? "dark" : "light";
+      const root = { dataset: {} };
+      resolveHead(storage, window.matchMedia, { documentElement: root });
+      assert.equal(root.dataset.theme, expected);
+      app = mountApp({ storage, now: () => fixed });
+      assert.equal(document.documentElement.dataset.theme, expected);
+      assert.equal($("#theme input:checked").value, explicit ? preference : "system");
+      system.matches = !dark;
+      system.dispatchEvent(new window.Event("change"));
+      assert.equal(document.documentElement.dataset.theme, explicit ? preference : dark ? "light" : "dark");
+    }
+  }
+});
+
+test("failed theme write keeps the active theme, task data, and Undo", () => {
+  const storage = {
+    getItem: (key) => window.localStorage.getItem(key),
+    setItem(key, value) {
+      if (key === "ledger-theme") throw new Error("Write denied");
+      window.localStorage.setItem(key, value);
+    },
+  };
+  setup(fixture(), { storage });
+  click('#tasks [data-action="toggle"]');
+  const saved = window.localStorage.getItem("todo-projects");
+  click('#theme input[value="pink"]');
+  assert.equal(document.documentElement.dataset.theme, "pink");
+  assert.equal($("#theme input:checked").value, "pink");
+  assert.match($("#data-error").textContent, /could not be saved/);
+  assert.equal(window.localStorage.getItem("todo-projects"), saved);
+  assert.equal(app.store.undoAvailable, true);
+  click("#undo");
+  assert.equal(all()[0].completed, false);
+});
+
 test("corrupt storage is never overwritten by startup or a failed capture", () => {
   setup("{bad");
   input("#capture-title", "A draft");

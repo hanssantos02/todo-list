@@ -56,6 +56,28 @@
   --overlay: #090907a8;
   --elevation: 0 16px 64px #0006;
 }
+:root[data-theme="pink"] {
+  color-scheme: light;
+  --paper: #fff1f4;
+  --sidebar: #f7e3eb;
+  --surface: #fffafb;
+  --ink: #34212b;
+  --muted: #654957;
+  --rule: #96677d;
+  --moss: #843354;
+  --moss-hover: #66233f;
+  --on-moss: #fff;
+  --selected: #f1d4e1;
+  --hover: #f4dde7;
+  --focus: #843354;
+  --high: #972f41;
+  --medium: #76511f;
+  --low: #42634c;
+  --danger: #942b45;
+  --error-bg: #f8dce3;
+  --overlay: #34212b80;
+  --elevation: 0 16px 64px #34212b38;
+}
 * {
   box-sizing: border-box;
 }
@@ -949,6 +971,57 @@ dialog form > label {
 .settings-section label {
   margin-block: 16px;
 }
+.theme-picker {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-inline-size: 0;
+}
+.theme-picker legend {
+  padding: 0;
+  margin-bottom: 8px;
+}
+.theme-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+.theme-picker label {
+  flex-direction: row;
+  align-items: center;
+  min-height: 44px;
+  margin: 0;
+  padding-inline: 4px;
+  cursor: pointer;
+}
+.theme-options input {
+  width: 16px;
+  height: 16px;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  accent-color: var(--moss);
+  cursor: pointer;
+}
+.theme-options input:focus-visible {
+  outline-offset: 3px;
+}
+.theme-swatch {
+  width: 14px;
+  height: 14px;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+  background: linear-gradient(135deg, #f6f1e7 50%, #211f1b 50%);
+}
+.theme-options [value="light"] + .theme-swatch {
+  background: #f6f1e7;
+}
+.theme-options [value="dark"] + .theme-swatch {
+  background: #211f1b;
+}
+.theme-options [value="pink"] + .theme-swatch {
+  background: #fff1f4;
+}
 .button-row {
   display: flex;
   flex-wrap: wrap;
@@ -1058,6 +1131,10 @@ dialog form > label {
 .toast .icon-button:hover {
   background: var(--muted);
   color: var(--paper);
+}
+:root[data-theme="pink"] .toast :focus-visible {
+  outline-color: var(--paper);
+  outline-offset: 2px;
 }
 .toast-hint {
   flex-basis: 100%;
@@ -1240,4 +1317,8 @@ dialog form > label {
   .results-line {
     min-height: 44px;
   }
+}
+/* F001 R1-01: Pink keyboard hints at full opacity so muted ink keeps 4.5:1 on every Pink surface. */
+:root[data-theme="pink"] kbd {
+  opacity: 1;
 }
