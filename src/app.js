@@ -23,6 +23,7 @@ import {
   garbageCollectAttachments,
 } from "./attachments.js";
 import { prepareImage as defaultPrepareImage } from "./images.js";
+import { syncConfig as defaultSyncConfig } from "./config.js";
 import {
   allTasks,
   dateStatus,
@@ -55,7 +56,15 @@ export function mountApp({
   now = () => new Date(),
   attachments,
   prepareImage = defaultPrepareImage,
+  syncConfig = defaultSyncConfig(),
 } = {}) {
+  const hasSyncConfig = Boolean(
+    syncConfig &&
+      typeof syncConfig.url === "string" &&
+      syncConfig.url.trim() &&
+      typeof syncConfig.anonKey === "string" &&
+      syncConfig.anonKey.trim(),
+  );
   const $ = (selector) => document.querySelector(selector);
   const initial = readProjects(storage);
   const store = createStore(initial.projects, {
@@ -828,8 +837,16 @@ export function mountApp({
     anchor.remove();
     setTimeout(() => revokeBlobUrl(url), 1000);
   }
+  function renderSyncSection() {
+    const status = $("#sync-status");
+    if (!status) return;
+    status.textContent = hasSyncConfig
+      ? "Sign-in will be available in a future update."
+      : "Sync isn't set up in this build.";
+  }
   function settings() {
     error("#data-error", "");
+    renderSyncSection();
     warning();
     openDialog("#settings-dialog");
   }

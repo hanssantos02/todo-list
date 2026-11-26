@@ -21,6 +21,7 @@ const old = {
   FormData: globalThis.FormData,
 };
 function setup(data, options = {}) {
+  const { beforeMount, ...mountOptions } = options;
   dom = new JSDOM(html, { url: "http://localhost/" });
   globalThis.window = dom.window;
   globalThis.document = dom.window.document;
@@ -40,10 +41,11 @@ function setup(data, options = {}) {
       "todo-projects",
       typeof data === "string" ? data : JSON.stringify(data),
     );
+  if (beforeMount) beforeMount(dom.window);
   app = mountApp({
     storage: dom.window.localStorage,
     now: () => fixed,
-    ...options,
+    ...mountOptions,
   });
   return dom.window.document;
 }
@@ -1394,4 +1396,160 @@ test("F004 backup v2 export/import round trip, missing images count, corrupt rej
   click('#tasks [data-action="notes"]');
   await flush();
   assert.match($("#tasks .task-thumbs").textContent, /Image not on this device/);
+});
+
+function installFailOnCallNetworkStubs() {
+  let calls = 0;
+  const originalGlobals = {
+    fetch: globalThis.fetch,
+    XMLHttpRequest: globalThis.XMLHttpRequest,
+    WebSocket: globalThis.WebSocket,
+    EventSource: globalThis.EventSource,
+  };
+  const fail = (api) => () => {
+    calls += 1;
+    throw new Error(`Unexpected network call via ${api}`);
+  };
+  class FailXhr {
+    constructor() {
+      fail("XMLHttpRequest")();
+    }
+  }
+  class FailWebSocket {
+    constructor() {
+      fail("WebSocket")();
+    }
+  }
+  class FailEventSource {
+    constructor() {
+      fail("EventSource")();
+    }
+  }
+
+  globalThis.fetch = fail("globalThis.fetch");
+  globalThis.XMLHttpRequest = FailXhr;
+  globalThis.WebSocket = FailWebSocket;
+  globalThis.EventSource = FailEventSource;
+
+  return {
+    get calls() {
+      return calls;
+    },
+    attachWindow(win) {
+      win.fetch = fail("window.fetch");
+      win.XMLHttpRequest = FailXhr;
+      win.WebSocket = FailWebSocket;
+      win.EventSource = FailEventSource;
+      Object.defineProperty(win.navigator, "sendBeacon", {
+        configurable: true,
+        value: fail("navigator.sendBeacon"),
+      });
+    },
+    restore() {
+      Object.assign(globalThis, originalGlobals);
+    },
+  };
+}
+
+function getSyncSections() {
+  return [...document.querySelectorAll("#settings-dialog .settings-section")].filter(
+    (section) => section.querySelector("h3")?.textContent === "Sync",
+  );
+}
+
+test("F005a Settings Sync section reflects unconfigured and configured states with zero network calls", () => {
+  const network = installFailOnCallNetworkStubs();
+  try {
+    // Unconfigured build (default syncConfig() returns null in Node)
+    setup(fixture(), { beforeMount: (win) => network.attachWindow(win) });
+    assert.equal(network.calls, 0);
+
+    click('#desktop-sidebar [data-action="settings"]');
+    assert.equal($("#settings-dialog").open, true);
+    let sections = getSyncSections();
+    assert.equal(sections.length, 1);
+    let heading = sections[0].querySelector("h3");
+    assert.equal(heading.textContent, "Sync");
+    assert.equal(sections[0].getAttribute("aria-labelledby"), heading.id);
+    assert.equal(
+      sections[0].querySelector("p").textContent,
+      "Sync isn't set up in this build.",
+    );
+    assert.equal(sections[0].querySelector("button, input, form, .status-dot"), null);
+
+    // Close and reopen via mobile navigation drawer -> still one section
+    click("#settings-dialog [data-close]");
+    assert.equal($("#settings-dialog").open, false);
+    click('[data-action="navigation"]');
+    click('#mobile-sidebar [data-action="settings"]');
+    assert.equal($("#settings-dialog").open, true);
+    sections = getSyncSections();
+    assert.equal(sections.length, 1);
+    assert.equal(
+      sections[0].querySelector("p").textContent,
+      "Sync isn't set up in this build.",
+    );
+
+    // Local controls remain working in unconfigured state
+    click('#theme input[value="pink"]');
+    assert.equal(document.documentElement.dataset.theme, "pink");
+    click("#settings-dialog [data-close]");
+    input("#capture-title", "Local task unconfigured");
+    submit("#capture-form");
+    assert.equal(all().length, 2);
+    click("#undo");
+    assert.equal(all().length, 1);
+    assert.equal(network.calls, 0);
+
+    // Configured build with synthetic pair
+    app.destroy();
+    dom.window.close();
+    setup(fixture(), {
+      beforeMount: (win) => network.attachWindow(win),
+      syncConfig: {
+        url: "https://demo-project.supabase.test",
+        anonKey: "sb_publishable_synthetic_fixture",
+      },
+    });
+    assert.equal(network.calls, 0);
+
+    click('#desktop-sidebar [data-action="settings"]');
+    assert.equal($("#settings-dialog").open, true);
+    sections = getSyncSections();
+    assert.equal(sections.length, 1);
+    heading = sections[0].querySelector("h3");
+    assert.equal(heading.textContent, "Sync");
+    assert.equal(sections[0].getAttribute("aria-labelledby"), heading.id);
+    assert.equal(
+      sections[0].querySelector("p").textContent,
+      "Sign-in will be available in a future update.",
+    );
+    assert.equal(sections[0].querySelector("button, input, form, .status-dot"), null);
+
+    // Close and reopen -> still one section with configured copy
+    click("#settings-dialog [data-close]");
+    assert.equal($("#settings-dialog").open, false);
+    click('#desktop-sidebar [data-action="settings"]');
+    assert.equal($("#settings-dialog").open, true);
+    sections = getSyncSections();
+    assert.equal(sections.length, 1);
+    assert.equal(
+      sections[0].querySelector("p").textContent,
+      "Sign-in will be available in a future update.",
+    );
+
+    // Local controls remain working in configured state
+    click('#theme input[value="dark"]');
+    assert.equal(document.documentElement.dataset.theme, "dark");
+    click("#settings-dialog [data-close]");
+    input("#capture-title", "Local task configured");
+    submit("#capture-form");
+    assert.equal(all().length, 2);
+    assert.match(window.localStorage.getItem("todo-projects"), /Local task configured/);
+    click("#undo");
+    assert.equal(all().length, 1);
+    assert.equal(network.calls, 0);
+  } finally {
+    network.restore();
+  }
 });
