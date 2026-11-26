@@ -2,7 +2,7 @@
 
 | Active feature | Status | Next role | Next action |
 |---|---|---|---|
-| F005c · Supabase adapter, sign-in UI and images | PLANNING | Planner (Chief; Codex out) | Detail F005c per F005.md split. |
+| F005c · Supabase adapter, sign-in UI and images | PLANNED (Chief) | Builder (Neon) | Build per [F005c.md](features/F005c.md). |
 
 ## Features
 
