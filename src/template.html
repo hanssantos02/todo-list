@@ -92,8 +92,18 @@
           <section
             id="week"
             class="week"
-            aria-label="Next seven days"
-          ></section>
+            aria-label="Seven-day overview"
+          >
+            <div class="week-header">
+              <span id="week-range" aria-live="polite" aria-atomic="true"></span>
+              <button type="button" class="quiet week-today" data-action="view" data-view="today">Today</button>
+            </div>
+            <div class="week-strip">
+              <button type="button" class="quiet icon-button week-arrow" data-action="previous-week" aria-label="Previous week">‹</button>
+              <div id="week-days" class="week-days"></div>
+              <button type="button" class="quiet icon-button week-arrow" data-action="next-week" aria-label="Next week">›</button>
+            </div>
+          </section>
           <section class="capture" aria-label="Quick task capture">
             <form id="capture-form" novalidate>
               <div class="capture-line">

@@ -220,9 +220,25 @@ export function renderBrief(container, projects, now = new Date()) {
   }
   container.append(counts);
 }
-export function renderWeek(container, projects, selected, now = new Date()) {
+export function renderWeek(container, range, projects, selected, start, now) {
+  const days = sevenDays(projects, start);
+  const end = new Date(start);
+  end.setHours(12, 0, 0, 0);
+  end.setDate(end.getDate() + days.length - 1);
+  const formatter = new Intl.DateTimeFormat(undefined, {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+  });
+  const label = formatter.formatRange(start, end);
+  if (range.textContent !== label) range.textContent = label;
+
+  const focusedDay = container.contains(document.activeElement)
+    ? document.activeElement.dataset.day
+    : null;
+  const today = localDate(now);
   container.replaceChildren();
-  sevenDays(projects, now).forEach((day) => {
+  days.forEach((day) => {
     const button = actionButton(
       "day",
       `${day.label}: ${day.count} open task${day.count === 1 ? "" : "s"}`,
@@ -230,9 +246,10 @@ export function renderWeek(container, projects, selected, now = new Date()) {
       "week-day",
     );
     button.dataset.day = day.date;
-    button.classList.toggle("is-today", day.date === localDate(now));
+    button.classList.toggle("is-today", day.date === today);
     button.classList.toggle("is-selected", day.date === selected);
     button.setAttribute("aria-pressed", String(day.date === selected));
+    if (day.date === today) button.setAttribute("aria-current", "date");
     const numeral = Number(day.date.slice(-2));
     button.append(
       el("span", "", day.day),
@@ -244,6 +261,7 @@ export function renderWeek(container, projects, selected, now = new Date()) {
       ),
     );
     container.append(button);
+    if (day.date === focusedDay) button.focus({ preventScroll: true });
   });
 }
 export function renderTasks(

@@ -64,6 +64,7 @@ export function mountApp({ storage, now = () => new Date() } = {}) {
   let externalConflict = false,
     storageError = initial.error;
   let pendingImport = 0;
+  let weekStart = null;
   let captureDateIsDefault = true;
   const returnFocus = new WeakMap();
   const findTask = (id) =>
@@ -173,6 +174,8 @@ export function mountApp({ storage, now = () => new Date() } = {}) {
   }
   function navigate(view, projectId) {
     state.view = view;
+    weekStart = null;
+    $("#week-days").scrollLeft = 0;
     if (projectId) state.projectId = projectId;
     resetFilters();
     expanded.clear();
@@ -184,6 +187,10 @@ export function mountApp({ storage, now = () => new Date() } = {}) {
     draw();
     $("#view-title").setAttribute("tabindex", "-1");
     $("#view-title").focus();
+  }
+  function drawWeek() {
+    const today = now();
+    renderWeek($("#week-days"), $("#week-range"), store.projects, state.day, weekStart ?? today, today);
   }
   function draw() {
     if (!store.projects.some((project) => project.id === state.projectId))
@@ -217,7 +224,7 @@ export function mountApp({ storage, now = () => new Date() } = {}) {
     $("#week").hidden =
       !["today", "upcoming"].includes(state.view) && !state.day;
     if (!$("#week").hidden)
-      renderWeek($("#week"), store.projects, state.day, now());
+      drawWeek();
     fillProjects(
       $("#capture-project"),
       store.projects,
@@ -377,7 +384,14 @@ export function mountApp({ storage, now = () => new Date() } = {}) {
       id = button.dataset.taskId;
     try {
       if (action === "view") navigate(button.dataset.view);
-      else if (action === "project")
+      else if (action === "previous-week" || action === "next-week") {
+        const start = new Date(weekStart ?? now());
+        start.setHours(12, 0, 0, 0);
+        start.setDate(start.getDate() + (action === "next-week" ? 7 : -7));
+        weekStart = start;
+        $("#week-days").scrollLeft = 0;
+        drawWeek();
+      } else if (action === "project")
         navigate("project", button.dataset.projectId);
       else if (action === "new-task") {
         $("#capture-title").focus();
@@ -418,12 +432,13 @@ export function mountApp({ storage, now = () => new Date() } = {}) {
         state.day = "";
         draw();
       } else if (action === "day") {
-        resetFilters();
         state.day = button.dataset.day;
         state.view = "all";
         $("#capture-date").value = state.day;
         draw();
-        restoreFocus(button);
+        const selected = $(`#week-days [data-day="${state.day}"]`);
+        selected.focus({ preventScroll: true });
+        selected.scrollIntoView({ block: "nearest", inline: "nearest" });
       } else if (action === "settings") settings();
       else if (action === "navigation") {
         renderNavigation($("#mobile-sidebar"), store.projects, state, now());

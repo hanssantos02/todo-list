@@ -373,12 +373,39 @@ kbd {
   color: var(--high);
 }
 .week {
-  display: grid;
-  grid-template-columns: repeat(7, minmax(0, 1fr));
   border-top: 1px solid var(--rule);
   border-bottom: 1px solid var(--rule);
   margin-bottom: var(--space-8);
   padding-block: var(--space-2);
+}
+.week-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+.week-today {
+  min-height: 44px;
+  padding-inline: var(--space-3);
+  border-radius: var(--radius);
+}
+.week-strip {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr) 44px;
+  align-items: center;
+}
+.week-arrow {
+  font-size: 1.5rem;
+}
+.week-days {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(max-content, 1fr));
+  overflow-x: auto;
+  padding: 4px;
+}
+.week-day:focus-visible {
+  outline-offset: -2px;
 }
 .week-day {
   display: flex;
@@ -386,6 +413,8 @@ kbd {
   align-items: center;
   gap: 2px;
   min-height: 90px;
+  min-width: 44px;
+  padding-inline: 4px;
   justify-content: center;
   color: var(--muted);
   border-radius: var(--radius);

@@ -394,16 +394,106 @@ test("project and selected-day filters intersect rather than overriding a select
   assert.equal(document.querySelectorAll(".task-row").length, 0);
 });
 
+const weekDates = () =>
+  [...document.querySelectorAll("#week [data-day]")].map((day) => day.dataset.day);
+const nextWeek = '#week [aria-label="Next week"]';
+const previousWeek = '#week [aria-label="Previous week"]';
+const returnToday = '#week [data-view="today"]';
+
+test("week paging preserves the list and draft through DST, selection and Today reset", () => {
+  const projects = fixture();
+  const task = projects[0].todos[0];
+  projects[0].todos.push(
+    { ...task, id: "future", title: "Future open", dueDate: "2026-11-07" },
+    { ...task, id: "done", title: "Future done", dueDate: "2026-11-07", completed: true },
+  );
+  setup(projects);
+  const initial = weekDates();
+  input("#capture-title", "Keep this draft");
+  change("#capture-date", "2026-11-02");
+  change("#filter-priority", "high");
+  $(nextWeek).focus();
+  click(nextWeek);
+  assert.deepEqual([weekDates()[0], weekDates().at(-1)], ["2026-10-31", "2026-11-06"]);
+  click(nextWeek);
+  assert.deepEqual([weekDates()[0], weekDates().at(-1)], ["2026-11-07", "2026-11-13"]);
+  assert.equal(document.activeElement, $(nextWeek));
+  assert.match($("#tasks").textContent, /A task/);
+  assert.equal($("#capture-title").value, "Keep this draft");
+  assert.equal($("#capture-date").value, "2026-11-02");
+  assert.equal($("#filter-priority").value, "high");
+
+  const due = '#week [data-day="2026-11-07"]';
+  assert.match($(due).getAttribute("aria-label"), /1 open task$/);
+  click(due);
+  assert.equal(document.activeElement, $(due));
+  assert.equal($(due).getAttribute("aria-pressed"), "true");
+  assert.match($("#tasks").textContent, /Future open/);
+  assert.doesNotMatch($("#tasks").textContent, /Future done/);
+  assert.equal($("#capture-date").value, "2026-11-07");
+  assert.equal($("#filter-priority").value, "high");
+
+  const empty = '#week [data-day="2026-11-08"]';
+  assert.match($(empty).getAttribute("aria-label"), /0 open tasks$/);
+  click(empty);
+  assert.equal(document.activeElement, $(empty));
+  assert.equal($("#capture-date").value, "2026-11-08");
+  assert.match($("#view-title").textContent, /Nov.*8/);
+  assert.equal(document.querySelectorAll(".task-row").length, 0);
+  click(previousWeek);
+  click(previousWeek);
+  assert.deepEqual(weekDates(), initial);
+  assert.equal(app.state.day, "2026-11-08");
+  click(returnToday);
+  assert.equal($("#view-title").textContent, "Today");
+  assert.equal($("#capture-date").value, "2026-10-24");
+  assert.match($("#tasks").textContent, /A task/);
+  assert.equal($("#capture-title").value, "Keep this draft");
+  click('#desktop-sidebar [data-view="all"]');
+  assert.equal($("#week").hidden, true);
+});
+
+test("Upcoming pages across December and January and Today returns to the live window", () => {
+  setup(undefined, { now: () => new Date(2026, 11, 24, 10) });
+  click('#desktop-sidebar [data-view="upcoming"]');
+  click(nextWeek);
+  assert.deepEqual([weekDates()[0], weekDates().at(-1)], ["2026-12-31", "2027-01-06"]);
+  assert.match($("#week-range").textContent, /2026.*2027/);
+  assert.equal($("#week-range").getAttribute("aria-live"), "polite");
+  assert.equal($("#view-title").textContent, "Upcoming");
+  click(returnToday);
+  assert.deepEqual([weekDates()[0], weekDates().at(-1)], ["2026-12-24", "2026-12-30"]);
+});
+
 test("overnight refresh advances the automatic Today date and preserves an explicit date", () => {
   let clock = new Date(2026, 9, 24, 23, 59);
   setup(fixture(), { now: () => clock });
   clock = new Date(2026, 9, 25, 0, 1);
   window.dispatchEvent(new window.Event("focus"));
   assert.equal($("#capture-date").value, "2026-10-25");
+  assert.equal(weekDates()[0], "2026-10-25");
+  assert.equal($("#week .is-today").dataset.day, "2026-10-25");
+  click(nextWeek);
+  click(previousWeek);
   change("#capture-date", "2026-11-02");
   clock = new Date(2026, 9, 26, 0, 1);
   window.dispatchEvent(new window.Event("focus"));
   assert.equal($("#capture-date").value, "2026-11-02");
+  assert.equal(weekDates()[0], "2026-10-25");
+  assert.equal($("#week .is-today").dataset.day, "2026-10-26");
+  click('#week [data-day="2026-10-25"]');
+  change("#capture-date", "2026-11-03");
+  clock = new Date(2026, 9, 27, 0, 1);
+  document.dispatchEvent(new window.Event("visibilitychange"));
+  assert.equal(weekDates()[0], "2026-10-25");
+  assert.equal(app.state.day, "2026-10-25");
+  assert.equal($("#capture-date").value, "2026-11-03");
+  assert.equal($("#week .is-today").dataset.day, "2026-10-27");
+  click(returnToday);
+  clock = new Date(2026, 9, 28, 0, 1);
+  document.dispatchEvent(new window.Event("visibilitychange"));
+  assert.equal(weekDates()[0], "2026-10-28");
+  assert.equal($("#capture-date").value, "2026-10-28");
 });
 
 test("closing settings cancels a pending file read without interrupting a new edit", async () => {
