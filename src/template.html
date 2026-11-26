@@ -333,6 +333,58 @@
             </select></label
           >
         </div>
+        <div class="editor-attachments" id="editor-attachments">
+          <div class="editor-attachments-header">
+            <span class="editor-attachments-label">Images</span>
+            <span
+              class="small muted"
+              id="editor-attachments-count"
+              aria-live="polite"
+            ></span>
+          </div>
+          <div class="editor-dropzone" id="editor-dropzone">
+            <div class="editor-dropzone-actions">
+              <button
+                type="button"
+                class="button secondary"
+                id="edit-add-images"
+                aria-describedby="edit-images-unavailable"
+              >
+                <span data-icon="image"></span> Add images
+              </button>
+              <input
+                id="edit-images-input"
+                class="sr-only"
+                type="file"
+                accept="image/*"
+                multiple
+                tabindex="-1"
+              />
+              <span class="small muted editor-dropzone-hint"
+                >Paste or drop images here · up to 10</span
+              >
+            </div>
+            <p
+              id="edit-images-status"
+              class="small muted editor-images-status"
+              role="status"
+              aria-live="polite"
+              hidden
+            ></p>
+            <p
+              id="edit-images-unavailable"
+              class="small muted editor-images-unavailable"
+              hidden
+            ></p>
+            <div
+              id="edit-images-errors"
+              class="editor-images-errors"
+              role="alert"
+              hidden
+            ></div>
+            <ul id="edit-images-list" class="editor-thumb-list" hidden></ul>
+          </div>
+        </div>
         <p id="task-error" class="form-error" role="alert" hidden></p>
         <div class="dialog-footer">
           <button type="button" class="button danger quiet" id="delete-task">
@@ -448,8 +500,16 @@
           Download original recovery data
         </button>
         <p class="small muted">
-          JSON · up to 5 MB · importing replaces this ledger after confirmation.
+          JSON · up to 150 MB (5 MB for v1) · importing replaces this ledger
+          after confirmation.
         </p>
+        <p
+          id="data-status"
+          class="small muted"
+          role="status"
+          aria-live="polite"
+          hidden
+        ></p>
         <p id="data-error" class="form-error" role="alert" hidden></p>
       </section>
       <section class="settings-section">
@@ -489,10 +549,61 @@
       <h2 id="focus-title"></h2>
       <p id="focus-meta" class="muted"></p>
       <p id="focus-notes" class="focus-notes"></p>
+      <div id="focus-attachments" class="focus-attachments" hidden></div>
       <p id="focus-error" class="form-error" role="alert" hidden></p>
       <button id="focus-complete" class="button primary">
         <span data-icon="check"></span> Mark complete
       </button>
+    </dialog>
+    <dialog
+      id="image-dialog"
+      class="image-dialog"
+      aria-labelledby="image-dialog-title"
+    >
+      <div class="image-dialog-header">
+        <div class="image-dialog-meta">
+          <h2 id="image-dialog-title" class="image-dialog-title"></h2>
+          <p
+            id="image-dialog-counter"
+            class="small muted"
+            aria-live="polite"
+          ></p>
+        </div>
+        <button
+          type="button"
+          class="icon-button"
+          id="image-dialog-close"
+          data-close
+          aria-label="Close image viewer"
+        ></button>
+      </div>
+      <div class="image-dialog-stage" id="image-dialog-stage">
+        <img id="image-dialog-img" class="image-dialog-img" alt="" hidden />
+        <p id="image-dialog-missing" class="image-dialog-missing muted" hidden>
+          Image not on this device
+        </p>
+      </div>
+      <div class="image-dialog-footer">
+        <p id="image-dialog-name" class="small muted image-dialog-name"></p>
+        <div class="image-dialog-nav">
+          <button
+            type="button"
+            class="button secondary"
+            id="image-dialog-prev"
+            aria-label="Previous image"
+          >
+            Previous
+          </button>
+          <button
+            type="button"
+            class="button secondary"
+            id="image-dialog-next"
+            aria-label="Next image"
+          >
+            Next
+          </button>
+        </div>
+      </div>
     </dialog>
     <div id="toast" class="toast" hidden>
       <span id="toast-message" role="status"></span

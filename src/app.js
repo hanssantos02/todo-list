@@ -9,12 +9,20 @@ import {
   moveTodo,
 } from "./project.js";
 import {
+  MAX_ATTACHMENTS_PER_TASK,
+  MAX_BACKUP_V2_BYTES,
+  encodeBase64,
   readProjects,
   saveProjects,
   exportBackup,
-  parseBackup,
+  parseBackupBundle,
 } from "./storage.js";
 import { createStore } from "./store.js";
+import {
+  createAttachmentStore,
+  garbageCollectAttachments,
+} from "./attachments.js";
+import { prepareImage as defaultPrepareImage } from "./images.js";
 import {
   allTasks,
   dateStatus,
@@ -30,23 +38,44 @@ import {
   weekEdge,
 } from "./views.js";
 import {
+  createThumbStrip,
   el,
   fillProjects,
   hydrateIcons,
   renderBrief,
   renderCalendar,
+  renderEditorThumbs,
   renderNavigation,
   renderTasks,
   renderWeek,
 } from "./ui.js";
 
-export function mountApp({ storage, now = () => new Date() } = {}) {
+export function mountApp({
+  storage,
+  now = () => new Date(),
+  attachments,
+  prepareImage = defaultPrepareImage,
+} = {}) {
   const $ = (selector) => document.querySelector(selector);
   const initial = readProjects(storage);
   const store = createStore(initial.projects, {
     save: (projects) => saveProjects(projects, storage),
     blocked: initial.blocked,
   });
+  const attachmentStore = attachments ?? createAttachmentStore();
+  const objectUrls = new Map();
+  const pendingUrlLoads = new Map();
+  const urlApi = () =>
+    typeof window.URL?.createObjectURL === "function"
+      ? window.URL
+      : globalThis.URL;
+  const createBlobUrl = (blob) => urlApi().createObjectURL(blob);
+  const revokeBlobUrl = (url) => {
+    if (!url) return;
+    try {
+      urlApi().revokeObjectURL(url);
+    } catch {}
+  };
   const state = {
     view: "today",
     projectId: store.projects[0].id,
@@ -68,7 +97,16 @@ export function mountApp({ storage, now = () => new Date() } = {}) {
     renamingId = null,
     focusingId = null,
     confirmCallback = null;
+  let editorDraft = [];
+  const editorPendingIds = new Set();
+  let editorSessionToken = 0;
+  let editorSaved = false;
+  let editorBusyCount = 0;
+  let viewerState = null;
+  let exporting = false;
+  let destroyed = false;
   const recoveryRaw = initial.raw;
+  let storageBlocked = initial.blocked;
   let externalConflict = false,
     storageError = initial.error;
   let pendingImport = 0;
@@ -83,6 +121,323 @@ export function mountApp({ storage, now = () => new Date() } = {}) {
   const activeProject = () =>
     store.projects.find((project) => project.id === state.projectId) ||
     store.projects[0];
+
+  const getCachedUrl = (id) => objectUrls.get(id) || null;
+  function collectActiveAttachmentIds() {
+    const active = new Set();
+    document
+      .querySelectorAll("#tasks [data-attachment-id]")
+      .forEach((node) => active.add(node.dataset.attachmentId));
+    if ($("#task-dialog")?.open) {
+      for (const item of editorDraft) active.add(item.id);
+    }
+    if ($("#focus-dialog")?.open) {
+      document
+        .querySelectorAll("#focus-attachments [data-attachment-id]")
+        .forEach((node) => active.add(node.dataset.attachmentId));
+    }
+    return active;
+  }
+  function pruneObjectUrls() {
+    const active = collectActiveAttachmentIds();
+    for (const [id, url] of objectUrls.entries()) {
+      if (!active.has(id)) {
+        revokeBlobUrl(url);
+        objectUrls.delete(id);
+      }
+    }
+  }
+  async function resolveThumbnailUrl(id) {
+    if (objectUrls.has(id)) return objectUrls.get(id);
+    if (pendingUrlLoads.has(id)) return pendingUrlLoads.get(id);
+    const load = (async () => {
+      try {
+        const blob = await attachmentStore.get(id);
+        if (destroyed || !blob) return null;
+        if (objectUrls.has(id)) return objectUrls.get(id);
+        const url = createBlobUrl(blob);
+        objectUrls.set(id, url);
+        return url;
+      } catch {
+        return null;
+      } finally {
+        pendingUrlLoads.delete(id);
+      }
+    })();
+    pendingUrlLoads.set(id, load);
+    return load;
+  }
+  function hydrateThumbnails(container) {
+    if (!container) return;
+    const buttons = [
+      ...container.querySelectorAll('.thumb-button[data-thumb-state="pending"]'),
+    ];
+    for (const button of buttons) {
+      const id = button.dataset.attachmentId;
+      const alt = button.dataset.alt || "";
+      resolveThumbnailUrl(id).then((url) => {
+        if (destroyed || !button.isConnected) {
+          pruneObjectUrls();
+          return;
+        }
+        if (url) {
+          const img = el("img", "thumb-img");
+          img.src = url;
+          img.alt = alt;
+          img.loading = "lazy";
+          img.decoding = "async";
+          button.classList.remove("is-missing");
+          button.dataset.thumbState = "loaded";
+          button.replaceChildren(img);
+        } else {
+          button.classList.add("is-missing");
+          button.dataset.thumbState = "missing";
+          button.replaceChildren(
+            el("span", "thumb-missing", "Image not on this device"),
+          );
+        }
+      });
+    }
+  }
+  function editorUnavailableReason() {
+    if (storageBlocked)
+      return "Images can't be added until saved data is recovered.";
+    if (externalConflict)
+      return "This ledger changed in another tab. Reload before adding images.";
+    if (!attachmentStore.available)
+      return "Images can't be saved in this browser window.";
+    return "";
+  }
+  function updateEditorAttachmentAvailability() {
+    const reason = editorUnavailableReason();
+    const unavailable = Boolean(reason);
+    $("#edit-add-images").disabled = unavailable;
+    $("#edit-images-input").disabled = unavailable;
+    $("#edit-images-unavailable").textContent = reason;
+    $("#edit-images-unavailable").hidden = !unavailable;
+  }
+  function setEditorImageErrors(messages) {
+    const container = $("#edit-images-errors");
+    container.replaceChildren();
+    container.hidden = messages.length === 0;
+    for (const message of messages) {
+      container.append(el("p", "", message));
+    }
+  }
+  function renderEditorAttachments() {
+    const count = editorDraft.length;
+    $("#editor-attachments-count").textContent = count
+      ? `${count} of ${MAX_ATTACHMENTS_PER_TASK}`
+      : "";
+    renderEditorThumbs($("#edit-images-list"), editorDraft, {
+      taskTitle: $("#edit-title").value || findTask(editingId)?.todo.title || "",
+      getCachedUrl,
+    });
+    hydrateThumbnails($("#edit-images-list"));
+    pruneObjectUrls();
+  }
+  async function addEditorFiles(rawFiles) {
+    const files = [...(rawFiles || [])].filter(Boolean);
+    if (!files.length || !$("#task-dialog").open) return;
+    const unavailableReason = editorUnavailableReason();
+    if (unavailableReason) {
+      setEditorImageErrors([unavailableReason]);
+      return;
+    }
+    const token = editorSessionToken;
+    setEditorImageErrors([]);
+    editorBusyCount += 1;
+    $("#edit-images-status").textContent =
+      files.length > 1 ? "Adding images…" : "Adding image…";
+    $("#edit-images-status").hidden = false;
+    const submitBtn = $('#task-form button[type="submit"]');
+    if (submitBtn) submitBtn.disabled = true;
+    const errors = [];
+    let capWarned = false;
+    try {
+      for (const file of files) {
+        if (destroyed || token !== editorSessionToken) break;
+        if (editorDraft.length >= MAX_ATTACHMENTS_PER_TASK) {
+          if (!capWarned) {
+            errors.push(
+              `You can attach up to ${MAX_ATTACHMENTS_PER_TASK} images per task.`,
+            );
+            capWarned = true;
+          }
+          break;
+        }
+        try {
+          const prepared = await prepareImage(file);
+          if (destroyed || token !== editorSessionToken) break;
+          if (editorDraft.length >= MAX_ATTACHMENTS_PER_TASK) {
+            if (!capWarned) {
+              errors.push(
+                `You can attach up to ${MAX_ATTACHMENTS_PER_TASK} images per task.`,
+              );
+              capWarned = true;
+            }
+            break;
+          }
+          const newId = crypto.randomUUID();
+          await attachmentStore.put(newId, prepared.blob);
+          if (destroyed || token !== editorSessionToken) {
+            await attachmentStore.delete(newId).catch(() => {});
+            break;
+          }
+          editorPendingIds.add(newId);
+          const safeName =
+            typeof prepared.name === "string"
+              ? prepared.name.slice(0, 120)
+              : "";
+          editorDraft.push({
+            id: newId,
+            type: prepared.type,
+            width: prepared.width,
+            height: prepared.height,
+            size: prepared.size,
+            name: safeName,
+            createdAt: now().toISOString(),
+          });
+          renderEditorAttachments();
+        } catch (err) {
+          if (
+            err?.name === "QuotaExceededError" ||
+            err?.code === 22 ||
+            err?.code === 1014
+          ) {
+            errors.push(
+              "Not enough browser storage for this image. Remove some images or export a backup.",
+            );
+          } else {
+            const detail = err?.message || "This image could not be read.";
+            errors.push(
+              files.length > 1 && file?.name
+                ? `${file.name}: ${detail}`
+                : detail,
+            );
+          }
+        }
+      }
+    } finally {
+      editorBusyCount = Math.max(0, editorBusyCount - 1);
+      if (!destroyed && token === editorSessionToken) {
+        if (editorBusyCount === 0) {
+          $("#edit-images-status").textContent = "";
+          $("#edit-images-status").hidden = true;
+          if (submitBtn) submitBtn.disabled = false;
+        }
+        setEditorImageErrors(errors);
+        updateEditorAttachmentAvailability();
+      }
+    }
+  }
+  async function renderViewerSlide() {
+    if (!viewerState) return;
+    const { items, index, taskTitle } = viewerState;
+    const item = items[index];
+    if (!item) return;
+    const loadToken = ++viewerState.loadToken;
+    $("#image-dialog-title").textContent = taskTitle || "Image";
+    $("#image-dialog-counter").textContent = `${index + 1} of ${items.length}`;
+    $("#image-dialog-name").textContent = item.name || "";
+    $("#image-dialog-prev").disabled = index <= 0;
+    $("#image-dialog-next").disabled = index >= items.length - 1;
+    const img = $("#image-dialog-img");
+    const missing = $("#image-dialog-missing");
+    if (viewerState.objectUrl) {
+      revokeBlobUrl(viewerState.objectUrl);
+      viewerState.objectUrl = null;
+    }
+    img.removeAttribute("src");
+    img.hidden = true;
+    missing.hidden = true;
+    let blob = null;
+    try {
+      blob = await attachmentStore.get(item.id);
+    } catch {
+      blob = null;
+    }
+    if (destroyed || !viewerState || viewerState.loadToken !== loadToken) return;
+    if (blob) {
+      const url = createBlobUrl(blob);
+      viewerState.objectUrl = url;
+      img.alt = `Image ${index + 1} for ${taskTitle || "task"}`;
+      img.src = url;
+      img.hidden = false;
+      missing.hidden = true;
+    } else {
+      img.hidden = true;
+      missing.hidden = false;
+    }
+  }
+  function openImageViewer(items, startIndex, taskTitle, trigger) {
+    if (!Array.isArray(items) || !items.length) return;
+    if (viewerState?.objectUrl) {
+      revokeBlobUrl(viewerState.objectUrl);
+    }
+    viewerState = {
+      items: structuredClone(items),
+      index: Math.max(0, Math.min(startIndex, items.length - 1)),
+      taskTitle: taskTitle || "",
+      trigger: trigger || document.activeElement,
+      objectUrl: null,
+      loadToken: 0,
+    };
+    const dialog = $("#image-dialog");
+    if (!dialog.open) dialog.showModal();
+    $("#image-dialog-close").focus();
+    renderViewerSlide();
+  }
+  async function handleExport() {
+    if (exporting) return;
+    exporting = true;
+    const exportBtn = document.querySelector('[data-action="export"]');
+    const status = $("#data-status");
+    error("#data-error", "");
+    if (exportBtn) exportBtn.disabled = true;
+    status.textContent = "Preparing backup…";
+    status.hidden = false;
+    try {
+      const files = {};
+      const canRead = await attachmentStore.checkAvailable();
+      if (canRead) {
+        const seen = new Set();
+        for (const { todo } of allTasks(store.projects)) {
+          for (const att of todo.attachments || []) {
+            if (seen.has(att.id)) continue;
+            seen.add(att.id);
+            const blob = await attachmentStore.get(att.id);
+            if (!blob) continue;
+            const buffer = await blob.arrayBuffer();
+            files[att.id] = {
+              type: blob.type || att.type,
+              data: encodeBase64(new Uint8Array(buffer)),
+            };
+          }
+        }
+      }
+      if (!destroyed) {
+        download(
+          exportBackup(store.projects, files),
+          `ledger-${localDate(now())}.json`,
+        );
+      }
+    } catch (err) {
+      if (!destroyed) {
+        error(
+          "#data-error",
+          err?.message || "Could not prepare backup.",
+        );
+      }
+    } finally {
+      exporting = false;
+      if (!destroyed) {
+        if (exportBtn) exportBtn.disabled = false;
+        status.textContent = "";
+        status.hidden = true;
+      }
+    }
+  }
 
   function error(id, message) {
     const node = $(id);
@@ -330,7 +685,11 @@ export function mountApp({ storage, now = () => new Date() } = {}) {
         const rows = cell ? [...cell.open, ...cell.done] : [];
         $("#calendar-day-heading").textContent = fullDate(state.day);
         $("#calendar-day-heading").hidden = false;
-        renderTasks($("#tasks"), rows, state, expanded, today);
+        renderTasks($("#tasks"), rows, state, expanded, today, {
+          getCachedUrl,
+        });
+        hydrateThumbnails($("#tasks"));
+        pruneObjectUrls();
         $("#clear-day").hidden = false;
         $("#result-count").textContent =
           `${rows.length} ${rows.length === 1 ? "task" : "tasks"}${state.query ? " matching your search" : " on this day"}`;
@@ -342,11 +701,15 @@ export function mountApp({ storage, now = () => new Date() } = {}) {
           .filter((c) => c.inMonth)
           .reduce((sum, c) => sum + c.open.length + c.done.length, 0);
         if (hasFilters && monthTotal === 0) {
-          renderTasks($("#tasks"), [], state, expanded, today);
+          renderTasks($("#tasks"), [], state, expanded, today, {
+            getCachedUrl,
+          });
+          pruneObjectUrls();
           $("#result-count").textContent =
             `0 tasks${state.query ? " matching your search" : " matching filters"}`;
         } else {
           $("#tasks").replaceChildren();
+          pruneObjectUrls();
           $("#result-count").textContent =
             `${monthTotal} ${monthTotal === 1 ? "task" : "tasks"} in ${heading} · Select a day for details`;
         }
@@ -369,7 +732,9 @@ export function mountApp({ storage, now = () => new Date() } = {}) {
         (!state.day || !todo.completed) &&
         (!state.filterProject || project.id === state.filterProject),
     );
-    renderTasks($("#tasks"), rows, state, expanded, today);
+    renderTasks($("#tasks"), rows, state, expanded, today, { getCachedUrl });
+    hydrateThumbnails($("#tasks"));
+    pruneObjectUrls();
     const count = [
       state.priority,
       state.status,
@@ -389,8 +754,15 @@ export function mountApp({ storage, now = () => new Date() } = {}) {
     const row = findTask(id);
     if (!row) return;
     editingId = id;
+    editorSessionToken += 1;
+    editorSaved = false;
+    editorBusyCount = 0;
+    editorDraft = structuredClone(row.todo.attachments || []);
+    editorPendingIds.clear();
     const form = $("#task-form");
     form.reset();
+    const submitBtn = $('#task-form button[type="submit"]');
+    if (submitBtn) submitBtn.disabled = false;
     fillProjects($("#edit-project"), store.projects, row.project.id);
     const todo = row.todo;
     for (const key of ["title", "description", "dueDate", "priority"])
@@ -398,8 +770,14 @@ export function mountApp({ storage, now = () => new Date() } = {}) {
     $("#task-dialog-title").textContent = "A closer look.";
     $("#delete-task").hidden = !id;
     error("#task-error", "");
+    setEditorImageErrors([]);
+    $("#edit-images-status").textContent = "";
+    $("#edit-images-status").hidden = true;
+    $("#edit-images-input").value = "";
     $("#edit-title").removeAttribute("aria-invalid");
+    updateEditorAttachmentAvailability();
     openDialog("#task-dialog", "#edit-title");
+    renderEditorAttachments();
   }
   function projectEditor(id) {
     renamingId = id || null;
@@ -439,7 +817,7 @@ export function mountApp({ storage, now = () => new Date() } = {}) {
     }
   }
   function download(text, name) {
-    const url = URL.createObjectURL(
+    const url = createBlobUrl(
       new Blob([text], { type: "application/json" }),
     );
     const anchor = el("a");
@@ -448,7 +826,7 @@ export function mountApp({ storage, now = () => new Date() } = {}) {
     document.body.append(anchor);
     anchor.click();
     anchor.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setTimeout(() => revokeBlobUrl(url), 1000);
   }
   function settings() {
     error("#data-error", "");
@@ -465,8 +843,25 @@ export function mountApp({ storage, now = () => new Date() } = {}) {
       `${prettyDate(row.todo.dueDate)} · ${row.todo.priority} priority`;
     $("#focus-notes").textContent =
       row.todo.description || "No notes. Just a little room to focus.";
+    const focusImages = $("#focus-attachments");
+    focusImages.replaceChildren();
+    const list = row.todo.attachments || [];
+    if (list.length > 0) {
+      focusImages.hidden = false;
+      focusImages.append(
+        createThumbStrip(list, {
+          taskId: row.todo.id,
+          taskTitle: row.todo.title,
+          getCachedUrl,
+          className: "thumb-strip",
+        }),
+      );
+    } else {
+      focusImages.hidden = true;
+    }
     error("#focus-error", "");
     openDialog("#focus-dialog");
+    if (list.length > 0) hydrateThumbnails(focusImages);
   }
   hydrateIcons();
   $("#current-date").textContent = now().toLocaleDateString(undefined, {
@@ -572,12 +967,40 @@ export function mountApp({ storage, now = () => new Date() } = {}) {
       else if (action === "navigation") {
         renderNavigation($("#mobile-sidebar"), store.projects, state, now());
         openDialog("#navigation-dialog");
-      } else if (action === "export")
-        download(
-          exportBackup(store.projects),
-          `ledger-${localDate(now())}.json`,
-        );
-      else if (action === "export-recovery" && recoveryRaw !== null)
+      } else if (action === "remove-editor-image") {
+        const attachmentId = button.dataset.attachmentId;
+        const idx = editorDraft.findIndex((item) => item.id === attachmentId);
+        if (idx !== -1) {
+          editorDraft.splice(idx, 1);
+          renderEditorAttachments();
+          const remaining = document.querySelectorAll(
+            "#edit-images-list .editor-thumb-remove",
+          );
+          if (remaining.length > 0) {
+            remaining[Math.min(idx, remaining.length - 1)].focus();
+          } else {
+            $("#edit-add-images").focus();
+          }
+        }
+      } else if (action === "view-image") {
+        const row = findTask(id);
+        const index = Number(button.dataset.index) || 0;
+        if (row?.todo.attachments?.length) {
+          openImageViewer(row.todo.attachments, index, row.todo.title, button);
+        }
+      } else if (action === "view-draft-image") {
+        const index = Number(button.dataset.index) || 0;
+        if (editorDraft.length) {
+          openImageViewer(
+            editorDraft,
+            index,
+            $("#edit-title").value || findTask(editingId)?.todo.title || "",
+            button,
+          );
+        }
+      } else if (action === "export") {
+        handleExport();
+      } else if (action === "export-recovery" && recoveryRaw !== null)
         download(recoveryRaw, `ledger-recovery-${localDate(now())}.json`);
       else if (action === "reload") window.location.reload();
     } catch (err) {
@@ -640,14 +1063,25 @@ export function mountApp({ storage, now = () => new Date() } = {}) {
   });
   on($("#task-form"), "submit", (event) => {
     event.preventDefault();
+    if (editorBusyCount > 0) return;
     const fields = Object.fromEntries(new FormData(event.currentTarget));
     try {
+      const nextAttachments = structuredClone(editorDraft);
       mutate("Task updated", (projects) => {
         const row = findTask(editingId);
         if (!row) throw new Error("This task is no longer available.");
         updateTodo(row.todo, fields);
+        row.todo.attachments = nextAttachments;
         moveTodo(projects, editingId, fields.projectId);
       });
+      const keptIds = new Set(nextAttachments.map((item) => item.id));
+      for (const pendingId of editorPendingIds) {
+        if (!keptIds.has(pendingId)) {
+          attachmentStore.delete(pendingId).catch(() => {});
+        }
+      }
+      editorPendingIds.clear();
+      editorSaved = true;
       $("#task-dialog").close();
     } catch (err) {
       error("#task-error", err.message);
@@ -693,10 +1127,29 @@ export function mountApp({ storage, now = () => new Date() } = {}) {
   });
   on($("#confirm-action"), "click", () => {
     if (!confirmCallback) return;
+    const run = confirmCallback;
     try {
-      confirmCallback();
-      confirmCallback = null;
-      $("#confirm-dialog").close();
+      const result = run();
+      if (result && typeof result.then === "function") {
+        $("#confirm-action").disabled = true;
+        result
+          .then(() => {
+            confirmCallback = null;
+            if (!destroyed) {
+              $("#confirm-action").disabled = false;
+              $("#confirm-dialog").close();
+            }
+          })
+          .catch((err) => {
+            if (!destroyed) {
+              $("#confirm-action").disabled = false;
+              error("#confirm-error", err.message);
+            }
+          });
+      } else {
+        confirmCallback = null;
+        $("#confirm-dialog").close();
+      }
     } catch (err) {
       error("#confirm-error", err.message);
     }
@@ -738,9 +1191,147 @@ export function mountApp({ storage, now = () => new Date() } = {}) {
     $("#toast").hidden = true;
     $("#capture-title").focus();
   });
+  on($("#edit-add-images"), "click", () => {
+    if (!$("#edit-add-images").disabled) $("#edit-images-input").click();
+  });
+  on($("#edit-images-input"), "change", (event) => {
+    const files = [...(event.target.files || [])];
+    event.target.value = "";
+    addEditorFiles(files);
+  });
+  on($("#task-dialog"), "paste", (event) => {
+    if (!$("#task-dialog").open) return;
+    const items = event.clipboardData?.items
+      ? [...event.clipboardData.items]
+      : [];
+    const itemFiles = items
+      .filter((item) => item.kind === "file")
+      .map((item) => item.getAsFile())
+      .filter(Boolean);
+    const directFiles =
+      !itemFiles.length && event.clipboardData?.files
+        ? [...event.clipboardData.files]
+        : [];
+    const pastedFiles = itemFiles.length ? itemFiles : directFiles;
+    if (!pastedFiles.length) return;
+    event.preventDefault();
+    addEditorFiles(pastedFiles);
+  });
+  const dropzone = $("#editor-dropzone");
+  on(dropzone, "dragenter", (event) => {
+    event.preventDefault();
+    dropzone.classList.add("is-dragover");
+  });
+  on(dropzone, "dragover", (event) => {
+    event.preventDefault();
+    dropzone.classList.add("is-dragover");
+  });
+  on(dropzone, "dragleave", (event) => {
+    if (!dropzone.contains(event.relatedTarget)) {
+      dropzone.classList.remove("is-dragover");
+    }
+  });
+  on(dropzone, "drop", (event) => {
+    event.preventDefault();
+    dropzone.classList.remove("is-dragover");
+    const files = [...(event.dataTransfer?.files || [])];
+    if (files.length) addEditorFiles(files);
+  });
+  on($("#image-dialog-prev"), "click", () => {
+    if (viewerState && viewerState.index > 0) {
+      viewerState.index -= 1;
+      renderViewerSlide();
+    }
+  });
+  on($("#image-dialog-next"), "click", () => {
+    if (viewerState && viewerState.index < viewerState.items.length - 1) {
+      viewerState.index += 1;
+      renderViewerSlide();
+    }
+  });
+  on($("#image-dialog"), "keydown", (event) => {
+    if (!$("#image-dialog").open || !viewerState) return;
+    if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      if (viewerState.index > 0) {
+        viewerState.index -= 1;
+        renderViewerSlide();
+      }
+    } else if (event.key === "ArrowRight") {
+      event.preventDefault();
+      if (viewerState.index < viewerState.items.length - 1) {
+        viewerState.index += 1;
+        renderViewerSlide();
+      }
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      $("#image-dialog").close();
+    }
+  });
   document.querySelectorAll("dialog").forEach((dialog) => {
     on(dialog, "close", () => {
-      if (dialog.id === "settings-dialog") pendingImport++;
+      if (dialog.id === "image-dialog") {
+        const trigger = viewerState?.trigger;
+        if (viewerState?.objectUrl) {
+          revokeBlobUrl(viewerState.objectUrl);
+        }
+        viewerState = null;
+        const img = $("#image-dialog-img");
+        img.removeAttribute("src");
+        img.hidden = true;
+        $("#image-dialog-missing").hidden = true;
+        if (trigger?.isConnected) {
+          trigger.focus();
+        } else if (
+          trigger?.dataset?.taskId &&
+          trigger?.dataset?.attachmentId
+        ) {
+          const replacement = [
+            ...document.querySelectorAll('[data-action="view-image"]'),
+          ].find(
+            (node) =>
+              node.dataset.taskId === trigger.dataset.taskId &&
+              node.dataset.attachmentId === trigger.dataset.attachmentId,
+          );
+          if (replacement) replacement.focus();
+          else if (!document.querySelector("dialog[open]"))
+            $("#capture-title").focus();
+        } else if (!document.querySelector("dialog[open]")) {
+          $("#capture-title").focus();
+        }
+        pruneObjectUrls();
+        return;
+      }
+      if (dialog.id === "task-dialog") {
+        editorSessionToken += 1;
+        if (!editorSaved && editorPendingIds.size > 0) {
+          const toDelete = [...editorPendingIds];
+          editorPendingIds.clear();
+          for (const pendingId of toDelete) {
+            attachmentStore.delete(pendingId).catch(() => {});
+          }
+        }
+        editorDraft = [];
+        editorSaved = false;
+        editorBusyCount = 0;
+        $("#edit-images-list").replaceChildren();
+        $("#edit-images-list").hidden = true;
+        $("#edit-images-status").textContent = "";
+        $("#edit-images-status").hidden = true;
+        const submitBtn = $('#task-form button[type="submit"]');
+        if (submitBtn) submitBtn.disabled = false;
+        pruneObjectUrls();
+      }
+      if (dialog.id === "focus-dialog") {
+        $("#focus-attachments").replaceChildren();
+        $("#focus-attachments").hidden = true;
+        pruneObjectUrls();
+      }
+      if (dialog.id === "settings-dialog") {
+        pendingImport++;
+        $("#data-status").textContent = "";
+        $("#data-status").hidden = true;
+      }
       restoreFocus(returnFocus.get(dialog));
     });
     on(dialog, "click", (event) => {
@@ -867,30 +1458,84 @@ export function mountApp({ storage, now = () => new Date() } = {}) {
     if (!file) return;
     error("#data-error", "");
     try {
-      if (file.size > 5 * 1024 * 1024)
-        throw new Error("Backup must be 5 MB or smaller.");
+      if (file.size > MAX_BACKUP_V2_BYTES)
+        throw new Error("Backup must be 150 MB or smaller.");
       const text = await file.text();
       if (token !== pendingImport || !$("#settings-dialog").open) return;
-      const projects = parseBackup(text);
+      const parsed = parseBackupBundle(text);
+      const { projects, files, missingIds } = parsed;
       const count = allTasks(projects).length;
+      const fileEntries = Object.entries(files);
+      const imageCount = fileEntries.length + missingIds.length;
+      const missingNote =
+        missingIds.length > 0
+          ? ` ${missingIds.length} ${missingIds.length === 1 ? "image" : "images"} missing from this backup.`
+          : "";
+      const imagePart =
+        imageCount > 0
+          ? `, ${count} task${count === 1 ? "" : "s"}, and ${imageCount} image${imageCount === 1 ? "" : "s"}`
+          : ` and ${count} task${count === 1 ? "" : "s"}`;
+      const applyReplacement = () => {
+        store.replace(projects);
+        storageBlocked = false;
+        storageError = null;
+        state.projectId = store.projects[0].id;
+        calendarMonth = null;
+        calendarActiveDay = null;
+        resetFilters();
+        state.view = "all";
+        draw();
+        notify(
+          missingIds.length > 0
+            ? `Backup restored (${missingIds.length} ${missingIds.length === 1 ? "image" : "images"} missing from this backup)`
+            : "Backup restored",
+        );
+      };
       confirm(
         "Replace this ledger?",
-        `This backup contains ${projects.length} project${projects.length === 1 ? "" : "s"} and ${count} task${count === 1 ? "" : "s"}. It replaces your current projects and tasks.${initial.blocked ? " Download the original recovery data first if you need it." : " You can undo until your next change or reload."}`,
+        `This backup contains ${projects.length} project${projects.length === 1 ? "" : "s"}${imagePart}.${missingNote} It replaces your current projects and tasks.${initial.blocked ? " Download the original recovery data first if you need it." : " You can undo until your next change or reload."}`,
         "Replace ledger",
         () => {
           if (externalConflict)
             throw new Error(
               "Reload the latest ledger before restoring a backup.",
             );
-          store.replace(projects);
-          storageError = null;
-          state.projectId = store.projects[0].id;
-          calendarMonth = null;
-          calendarActiveDay = null;
-          resetFilters();
-          state.view = "all";
-          draw();
-          notify("Backup restored");
+          if (fileEntries.length === 0) {
+            applyReplacement();
+            return;
+          }
+          return (async () => {
+            const ready = await attachmentStore.checkAvailable();
+            if (!ready) {
+              throw new Error(
+                "Images can't be saved in this browser window.",
+              );
+            }
+            const existingKeys = new Set(await attachmentStore.keys());
+            const writtenIds = [];
+            try {
+              for (const [id, entry] of fileEntries) {
+                const blob = new Blob([entry.bytes], { type: entry.type });
+                await attachmentStore.put(id, blob);
+                if (!existingKeys.has(id)) writtenIds.push(id);
+              }
+              applyReplacement();
+            } catch (err) {
+              for (const writtenId of writtenIds) {
+                await attachmentStore.delete(writtenId).catch(() => {});
+              }
+              if (
+                err?.name === "QuotaExceededError" ||
+                err?.code === 22 ||
+                err?.code === 1014
+              ) {
+                throw new Error(
+                  "Not enough browser storage for these images. Remove some images or export a backup.",
+                );
+              }
+              throw err;
+            }
+          })();
         },
       );
     } catch (err) {
@@ -906,6 +1551,7 @@ export function mountApp({ storage, now = () => new Date() } = {}) {
       storageError =
         "Ledger changed in another tab. Export your current ledger if needed, then reload to use the latest data.";
       warning();
+      if ($("#task-dialog").open) updateEditorAttachmentAvailability();
     }
   });
   let currentDay = localDate(now());
@@ -934,13 +1580,38 @@ export function mountApp({ storage, now = () => new Date() } = {}) {
   on(window, "focus", refreshDay);
   on(document, "visibilitychange", refreshDay);
   draw();
+  const startupReady = (async () => {
+    try {
+      const ready = await attachmentStore.checkAvailable();
+      if (destroyed) return;
+      if (!ready && $("#task-dialog").open)
+        updateEditorAttachmentAvailability();
+      if (ready && !storageBlocked && !externalConflict) {
+        await garbageCollectAttachments(attachmentStore, store.projects, {
+          blocked: storageBlocked || externalConflict,
+          preserveIds: editorPendingIds,
+          now,
+        });
+      }
+    } catch {}
+  })();
   return {
     store,
     state,
+    attachments: attachmentStore,
+    startupReady,
     draw,
     destroy() {
+      destroyed = true;
       listeners.forEach((remove) => remove());
       pendingImport++;
+      editorSessionToken += 1;
+      if (viewerState?.objectUrl) {
+        revokeBlobUrl(viewerState.objectUrl);
+        viewerState = null;
+      }
+      for (const url of objectUrls.values()) revokeBlobUrl(url);
+      objectUrls.clear();
     },
   };
 }

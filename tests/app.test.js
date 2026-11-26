@@ -3,7 +3,11 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { JSDOM } from "jsdom";
 import { mountApp } from "../src/app.js";
-import { exportBackup } from "../src/storage.js";
+import { exportBackup, encodeBase64 } from "../src/storage.js";
+import {
+  createAttachmentStore,
+  createMemoryBackend,
+} from "../src/attachments.js";
 
 const html = readFileSync(
   new URL("../src/template.html", import.meta.url),
@@ -902,4 +906,492 @@ test("Calendar storage write failure while completing from details leaves grid u
     "Thursday, November 26, 2026: 1 open, 0 done",
   );
   assert.match($("#storage-warning").textContent, /could not save/);
+});
+
+const flush = async (turns = 4) => {
+  for (let i = 0; i < turns; i++) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+};
+
+function stubPrepareImage(file) {
+  if (!file || !file.type?.startsWith("image/") || file.type === "image/svg+xml") {
+    return Promise.reject(new Error("Only images can be attached."));
+  }
+  if (file.size > 25 * 1024 * 1024) {
+    return Promise.reject(new Error("Images must be 25 MB or smaller."));
+  }
+  if (file.corrupt) {
+    return Promise.reject(new Error("This image could not be read."));
+  }
+  const bytes = new Uint8Array([82, 73, 70, 70, 1, 2, 3, 4]);
+  const blob = new Blob([bytes], { type: "image/webp" });
+  return Promise.resolve({
+    blob,
+    type: "image/webp",
+    width: Math.min(file.width || 1600, 2048),
+    height: Math.min(file.height || 900, 2048),
+    size: blob.size,
+    name: file.name || "pasted-image",
+  });
+}
+
+function installUrlSpy() {
+  let seq = 0;
+  const created = [];
+  const revoked = [];
+  window.URL.createObjectURL = () => {
+    const url = `blob:test-${++seq}`;
+    created.push(url);
+    return url;
+  };
+  window.URL.revokeObjectURL = (url) => {
+    revoked.push(url);
+  };
+  return { created, revoked };
+}
+
+function dispatchFileInput(files) {
+  Object.defineProperty($("#edit-images-input"), "files", {
+    configurable: true,
+    value: files,
+  });
+  $("#edit-images-input").dispatchEvent(
+    new window.Event("change", { bubbles: true }),
+  );
+}
+
+test("F004 editor add (picker, paste, drop), mixed errors, 10 cap, Cancel cleans pending, Save keeps metadata only", async () => {
+  const backend = createMemoryBackend();
+  const attachments = createAttachmentStore({ backend });
+  setup(fixture(), { attachments, prepareImage: stubPrepareImage });
+  const urls = installUrlSpy();
+
+  click("#tasks .task-title");
+  assert.equal($("#task-dialog").open, true);
+
+  // Picker with mixed valid + invalid (PDF, SVG, >25MB) -> valid adds, invalid shows errors
+  dispatchFileInput([
+    { name: "photo1.png", type: "image/png", size: 1000, width: 4000, height: 3000 },
+    { name: "doc.pdf", type: "application/pdf", size: 500 },
+    { name: "icon.svg", type: "image/svg+xml", size: 200 },
+    { name: "huge.png", type: "image/png", size: 26 * 1024 * 1024 },
+    { name: "<img src=x onerror=alert(1)>.png", type: "image/png", size: 800 },
+  ]);
+  await flush();
+  assert.equal(document.querySelectorAll("#edit-images-list .editor-thumb-item").length, 2);
+  assert.match($("#edit-images-errors").textContent, /Only images can be attached/);
+  assert.match($("#edit-images-errors").textContent, /25 MB/);
+  // Untrusted filename rendered as text only, no injected img element with onerror
+  const names = [...document.querySelectorAll(".editor-thumb-name")].map((n) => n.textContent);
+  assert.ok(names.includes("<img src=x onerror=alert(1)>.png"));
+
+  // Text-only paste inside title field is NOT prevented
+  $("#edit-title").focus();
+  const textPaste = new window.Event("paste", { bubbles: true, cancelable: true });
+  textPaste.clipboardData = {
+    items: [{ kind: "string", type: "text/plain" }],
+    files: [],
+  };
+  $("#edit-title").dispatchEvent(textPaste);
+  assert.equal(textPaste.defaultPrevented, false);
+
+  // Image paste while focused in #edit-title attaches image and prevents garbage text
+  const imgPaste = new window.Event("paste", { bubbles: true, cancelable: true });
+  const pastedFile = { name: "clip.png", type: "image/png", size: 400 };
+  imgPaste.clipboardData = {
+    items: [
+      { kind: "string", type: "text/plain" },
+      { kind: "file", type: "image/png", getAsFile: () => pastedFile },
+    ],
+    files: [pastedFile],
+  };
+  $("#edit-title").dispatchEvent(imgPaste);
+  assert.equal(imgPaste.defaultPrevented, true);
+  await flush();
+  assert.equal(document.querySelectorAll("#edit-images-list .editor-thumb-item").length, 3);
+
+  // Cancel deletes all 3 pending blobs and leaves task unchanged
+  click("#task-dialog .dialog-footer [data-close]");
+  await flush();
+  assert.equal(all()[0].attachments.length, 0);
+  assert.deepEqual(await attachments.keys(), []);
+
+  // Reopen, add via drop + picker up to 10 + 1 over cap
+  click("#tasks .task-title");
+  const dropEvent = new window.Event("drop", { bubbles: true, cancelable: true });
+  dropEvent.dataTransfer = {
+    files: [{ name: "dropped.png", type: "image/png", size: 500 }],
+  };
+  $("#editor-dropzone").dispatchEvent(dropEvent);
+  await flush();
+  assert.equal(document.querySelectorAll("#edit-images-list .editor-thumb-item").length, 1);
+
+  const tenMore = Array.from({ length: 10 }, (_, i) => ({
+    name: `batch-${i}.png`,
+    type: "image/png",
+    size: 500,
+  }));
+  dispatchFileInput(tenMore);
+  await flush(15);
+  assert.equal(document.querySelectorAll("#edit-images-list .editor-thumb-item").length, 10);
+  assert.match($("#edit-images-errors").textContent, /up to 10 images/);
+
+  // Save persists metadata ONLY in localStorage (no image bytes/base64)
+  submit("#task-form");
+  await flush();
+  assert.equal(all()[0].attachments.length, 10);
+  assert.equal((await attachments.keys()).length, 10);
+  const rawStorage = window.localStorage.getItem("todo-projects");
+  assert.ok(rawStorage.includes("dropped.png"));
+  assert.ok(rawStorage.length < 4000);
+  assert.ok(urls.revoked.length > 0);
+});
+
+test("F004 row indicator, expanded strip, Calendar day strip, Focus strip, viewer ←/→/Esc/focus return, remove + Undo, GC", async () => {
+  const oldCreatedAt = new Date(fixed.getTime() - 48 * 60 * 60 * 1000).toISOString();
+  const youngCreatedAt = new Date(fixed.getTime() - 5 * 60 * 1000).toISOString();
+  const backend = createMemoryBackend({
+    initial: [
+      ["img-1", new Blob([new Uint8Array([1, 2, 3])], { type: "image/webp" }), oldCreatedAt],
+      ["img-2", new Blob([new Uint8Array([4, 5, 6])], { type: "image/webp" }), oldCreatedAt],
+      ["orphan-old", new Blob([new Uint8Array([7, 8])], { type: "image/webp" }), oldCreatedAt],
+      ["orphan-young", new Blob([new Uint8Array([9, 10])], { type: "image/webp" }), youngCreatedAt],
+    ],
+  });
+  const attachments = createAttachmentStore({ backend });
+
+  const data = fixture();
+  data[0].todos[0].attachments = [
+    {
+      id: "img-1",
+      type: "image/webp",
+      width: 800,
+      height: 600,
+      size: 3,
+      name: "first.webp",
+      createdAt: "2026-10-24T10:00:00.000Z",
+    },
+    {
+      id: "img-2",
+      type: "image/webp",
+      width: 640,
+      height: 480,
+      size: 3,
+      name: "second.webp",
+      createdAt: "2026-10-24T10:01:00.000Z",
+    },
+  ];
+
+  setup(data, { attachments, prepareImage: stubPrepareImage });
+  const urls = installUrlSpy();
+  await app.startupReady;
+
+  // Startup GC deleted old orphan, kept referenced img-1 & img-2 and young orphan (another tab's unsaved image)
+  assert.deepEqual((await attachments.keys()).sort(), ["img-1", "img-2", "orphan-young"]);
+
+  // Row shows count indicator "2 images"
+  assert.match($("#tasks .task-meta").textContent, /2 images/);
+  assert.equal($("#tasks .task-thumbs"), null);
+
+  // Expanding notes shows thumbnail strip
+  click('#tasks [data-action="notes"]');
+  await flush();
+  const thumbs = [...document.querySelectorAll("#tasks .task-thumbs .thumb-button")];
+  assert.equal(thumbs.length, 2);
+  assert.equal(thumbs[0].querySelector("img").alt, "Image 1 for A task");
+
+  // Open viewer from first thumbnail, check counter, Next, ArrowLeft, Esc, focus return, URL revoke
+  thumbs[0].focus();
+  thumbs[0].click();
+  await flush();
+  assert.equal($("#image-dialog").open, true);
+  assert.equal($("#image-dialog-counter").textContent, "1 of 2");
+  assert.equal($("#image-dialog-name").textContent, "first.webp");
+  assert.equal($("#image-dialog-prev").disabled, true);
+  assert.equal($("#image-dialog-next").disabled, false);
+
+  click("#image-dialog-next");
+  await flush();
+  assert.equal($("#image-dialog-counter").textContent, "2 of 2");
+  assert.equal($("#image-dialog-name").textContent, "second.webp");
+  assert.equal($("#image-dialog-next").disabled, true);
+
+  press($("#image-dialog"), "ArrowLeft");
+  await flush();
+  assert.equal($("#image-dialog-counter").textContent, "1 of 2");
+
+  const revokedBeforeClose = urls.revoked.length;
+  press($("#image-dialog"), "Escape");
+  assert.equal($("#image-dialog").open, false);
+  assert.equal(document.activeElement, thumbs[0]);
+  assert.ok(urls.revoked.length > revokedBeforeClose);
+
+  // Calendar day details shows thumbnail strip without expanding notes
+  click('#desktop-sidebar [data-view="calendar"]');
+  click('#calendar-grid [data-day="2026-10-24"]');
+  await flush();
+  assert.equal(document.querySelectorAll("#tasks .task-thumbs .thumb-button").length, 2);
+
+  // Focus dialog shows thumbnail strip and opening viewer does NOT close Focus
+  click('#tasks [data-action="focus"]');
+  await flush();
+  assert.equal($("#focus-dialog").open, true);
+  const focusThumb = $("#focus-attachments .thumb-button");
+  assert.ok(focusThumb);
+  focusThumb.focus();
+  focusThumb.click();
+  await flush();
+  assert.equal($("#image-dialog").open, true);
+  assert.equal($("#focus-dialog").open, true);
+  click("#image-dialog-close");
+  assert.equal($("#image-dialog").open, false);
+  assert.equal($("#focus-dialog").open, true);
+  assert.equal(document.activeElement, focusThumb);
+  click("#focus-dialog [data-close]");
+
+  // Remove image + Save, then Undo -> image restored & blob still present
+  click("#tasks .task-title");
+  await flush();
+  click('#edit-images-list [data-attachment-id="img-1"][data-action="remove-editor-image"]');
+  submit("#task-form");
+  assert.equal(all()[0].attachments.length, 1);
+  assert.ok(await attachments.get("img-1"));
+  click("#undo");
+  assert.equal(all()[0].attachments.length, 2);
+  assert.ok(await attachments.get("img-1"));
+
+  // Delete task + Undo restores images; delete + reload runs startup GC
+  click("#tasks .task-title");
+  click("#delete-task");
+  assert.equal(all().length, 0);
+  click("#undo");
+  assert.equal(all().length, 1);
+  assert.equal(all()[0].attachments.length, 2);
+
+  click("#tasks .task-title");
+  click("#delete-task");
+  const savedAfterDelete = window.localStorage.getItem("todo-projects");
+  app.destroy();
+  setup(savedAfterDelete, { attachments, prepareImage: stubPrepareImage });
+  await app.startupReady;
+  assert.deepEqual(await attachments.keys(), ["orphan-young"]);
+
+  // Reloading after the 24 h grace period clears the remaining young orphan too
+  app.destroy();
+  setup(savedAfterDelete, {
+    attachments,
+    prepareImage: stubPrepareImage,
+    now: () => new Date(fixed.getTime() + 25 * 60 * 60 * 1000),
+  });
+  await app.startupReady;
+  assert.deepEqual(await attachments.keys(), []);
+});
+
+test("F004 missing blob placeholder, unavailable backend, quota error, and blocked storage skip GC", async () => {
+  // Missing blob shows placeholder in strip and viewer
+  const backend = createMemoryBackend();
+  const attachments = createAttachmentStore({ backend });
+  const data = fixture();
+  data[0].todos[0].attachments = [
+    {
+      id: "missing-id",
+      type: "image/webp",
+      width: 500,
+      height: 500,
+      size: 100,
+      name: "gone.webp",
+      createdAt: "2026-10-24T10:00:00.000Z",
+    },
+  ];
+  setup(data, { attachments, prepareImage: stubPrepareImage });
+  click('#tasks [data-action="notes"]');
+  await flush();
+  assert.match($("#tasks .task-thumbs").textContent, /Image not on this device/);
+  click("#tasks .task-thumbs .thumb-button");
+  await flush();
+  assert.equal($("#image-dialog-missing").hidden, false);
+  assert.match($("#image-dialog-missing").textContent, /Image not on this device/);
+  click("#image-dialog-close");
+
+  // Quota error on put shows message and adds nothing
+  backend.quotaExceeded = true;
+  click("#tasks .task-title");
+  dispatchFileInput([{ name: "big.png", type: "image/png", size: 500 }]);
+  await flush();
+  assert.match($("#edit-images-errors").textContent, /Not enough browser storage/);
+  assert.equal(document.querySelectorAll("#edit-images-list .editor-thumb-item").length, 1);
+  click("#task-dialog .dialog-footer [data-close]");
+  app.destroy();
+
+  // Unavailable backend disables Add images with reason, keeps placeholders
+  const offline = createAttachmentStore({
+    backend: createMemoryBackend({ available: false }),
+  });
+  setup(data, { attachments: offline, prepareImage: stubPrepareImage });
+  click("#tasks .task-title");
+  assert.equal($("#edit-add-images").disabled, true);
+  assert.match($("#edit-images-unavailable").textContent, /can't be saved in this browser window/);
+  app.destroy();
+
+  // Blocked storage never runs GC (even for old blobs) and disables Add images
+  const preservedBackend = createMemoryBackend({
+    initial: [
+      [
+        "keep-during-recovery",
+        new Blob(["x"], { type: "image/webp" }),
+        new Date(fixed.getTime() - 48 * 60 * 60 * 1000).toISOString(),
+      ],
+    ],
+  });
+  const preservedStore = createAttachmentStore({ backend: preservedBackend });
+  setup("{corrupt-json", { attachments: preservedStore, prepareImage: stubPrepareImage });
+  await app.startupReady;
+  assert.deepEqual(await preservedStore.keys(), ["keep-during-recovery"]);
+});
+
+test("F004 backup v2 export/import round trip, missing images count, corrupt rejection, and blob rollback", async () => {
+  const bytes = new Uint8Array([10, 20, 30, 40, 50]);
+  const sourceBackend = createMemoryBackend({
+    initial: [["img-1", new Blob([bytes], { type: "image/webp" })]],
+  });
+  const sourceStore = createAttachmentStore({ backend: sourceBackend });
+  const data = fixture();
+  data[0].todos[0].attachments = [
+    {
+      id: "img-1",
+      type: "image/webp",
+      width: 600,
+      height: 400,
+      size: 5,
+      name: "snap.webp",
+      createdAt: "2026-10-24T10:00:00.000Z",
+    },
+  ];
+  setup(data, { attachments: sourceStore, prepareImage: stubPrepareImage });
+
+  // Capture exported JSON via URL.createObjectURL
+  let exportedBlob = null;
+  dom.window.HTMLAnchorElement.prototype.click = function () {};
+  window.URL.createObjectURL = (blob) => {
+    exportedBlob = blob;
+    return "blob:export-1";
+  };
+  window.URL.revokeObjectURL = () => {};
+  click('#desktop-sidebar [data-action="settings"]');
+  click('[data-action="export"]');
+  await flush(8);
+  assert.ok(exportedBlob);
+  const exportedText = await exportedBlob.text();
+  const parsedExport = JSON.parse(exportedText);
+  assert.equal(parsedExport.version, 2);
+  assert.equal(parsedExport.files["img-1"].data, encodeBase64(bytes));
+  app.destroy();
+
+  // Import into a fresh profile restores tasks and viewable image blob
+  const targetBackend = createMemoryBackend();
+  const targetStore = createAttachmentStore({ backend: targetBackend });
+  setup([], { attachments: targetStore, prepareImage: stubPrepareImage });
+  installUrlSpy();
+  click('#desktop-sidebar [data-action="settings"]');
+
+  const choose = async (text) => {
+    Object.defineProperty($("#import-file"), "files", {
+      configurable: true,
+      value: [{ size: text.length, text: async () => text }],
+    });
+    $("#import-file").dispatchEvent(
+      new window.Event("change", { bubbles: true }),
+    );
+    await flush();
+  };
+
+  // Corrupt base64 rejected without changing existing ledger
+  const corrupt = JSON.stringify({
+    ...parsedExport,
+    files: { "img-1": { type: "image/webp", data: "not!base64!!" } },
+  });
+  await choose(corrupt);
+  assert.match($("#data-error").textContent, /corrupt/i);
+  assert.equal($("#confirm-dialog").open, false);
+
+  // Blob write quota failure aborts import and deletes any blobs written so far
+  targetBackend.quotaExceeded = true;
+  await choose(exportedText);
+  assert.equal($("#confirm-dialog").open, true);
+  assert.match($("#confirm-copy").textContent, /1 image/);
+  click("#confirm-action");
+  await flush();
+  assert.equal($("#confirm-dialog").open, true);
+  assert.match($("#confirm-error").textContent, /Not enough browser storage/);
+  assert.equal(all().length, 0);
+  assert.deepEqual(await targetStore.keys(), []);
+  click("#confirm-dialog [data-close]");
+
+  // Succeeds when storage has room
+  targetBackend.quotaExceeded = false;
+  click('#desktop-sidebar [data-action="settings"]');
+  await choose(exportedText);
+  click("#confirm-action");
+  await flush(8);
+  assert.equal($("#confirm-dialog").open, false);
+  assert.equal(all().length, 1);
+  assert.equal(all()[0].attachments[0].id, "img-1");
+  const restoredBlob = await targetStore.get("img-1");
+  assert.ok(restoredBlob);
+  assert.deepEqual([...new Uint8Array(await restoredBlob.arrayBuffer())], [...bytes]);
+
+  // Missing image entry imports as placeholder and counts in summary
+  const missingFileBackup = JSON.stringify({
+    format: "ledger",
+    version: 2,
+    exportedAt: "2026-10-24T10:00:00.000Z",
+    projects: [
+      {
+        id: "p-miss",
+        name: "Restored",
+        todos: [
+          {
+            id: "t-miss",
+            title: "Has missing imgs",
+            description: "",
+            dueDate: "2026-10-24",
+            priority: "medium",
+            completed: false,
+            createdAt: "2026-10-24T10:00:00.000Z",
+            attachments: [
+              {
+                id: "miss-1",
+                type: "image/webp",
+                width: 100,
+                height: 100,
+                size: 10,
+                name: "a.webp",
+                createdAt: "2026-10-24T10:00:00.000Z",
+              },
+              {
+                id: "miss-2",
+                type: "image/webp",
+                width: 100,
+                height: 100,
+                size: 10,
+                name: "b.webp",
+                createdAt: "2026-10-24T10:00:00.000Z",
+              },
+            ],
+          },
+        ],
+      },
+    ],
+    files: {},
+  });
+  click('#desktop-sidebar [data-action="settings"]');
+  await choose(missingFileBackup);
+  assert.match($("#confirm-copy").textContent, /2 images missing from this backup/);
+  click("#confirm-action");
+  await flush();
+  assert.equal(all()[0].id, "t-miss");
+  click('#tasks [data-action="notes"]');
+  await flush();
+  assert.match($("#tasks .task-thumbs").textContent, /Image not on this device/);
 });

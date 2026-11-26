@@ -38,6 +38,8 @@ const paths = {
   upload: "M12 15V3m-5 5 5-5 5 5M4 16v5h16v-5",
   lock: "M7 11V8a5 5 0 0 1 10 0v3M5 11h14v10H5V11Zm7 4v2",
   brand: "M5 3h14v18H5V3Zm4 5h6m-6 4h6m-6 4h3",
+  image:
+    "M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1Zm4.5 5a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3ZM21 15l-5-5-6 6-3-3-4 4",
 };
 export function icon(name) {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -382,12 +384,108 @@ export function renderCalendar(
   }
 }
 
+export function createThumbButton(
+  attachment,
+  { index, total, taskId, taskTitle, action = "view-image", getCachedUrl } = {},
+) {
+  const titleText = taskTitle || "task";
+  const altText = `Image ${index + 1} for ${titleText}`;
+  const button = el("button", "thumb-button");
+  button.type = "button";
+  button.dataset.action = action;
+  if (taskId) button.dataset.taskId = taskId;
+  button.dataset.attachmentId = attachment.id;
+  button.dataset.index = String(index);
+  button.dataset.alt = altText;
+  button.setAttribute(
+    "aria-label",
+    `View image ${index + 1} of ${total} for ${titleText}`,
+  );
+  const cached = getCachedUrl?.(attachment.id);
+  if (typeof cached === "string" && cached) {
+    const img = el("img", "thumb-img");
+    img.src = cached;
+    img.alt = altText;
+    img.loading = "lazy";
+    img.decoding = "async";
+    button.dataset.thumbState = "loaded";
+    button.append(img);
+  } else {
+    button.dataset.thumbState = "pending";
+    const loading = el("span", "thumb-placeholder");
+    loading.setAttribute("aria-hidden", "true");
+    button.append(loading);
+  }
+  return button;
+}
+
+export function createThumbStrip(
+  attachments,
+  { taskId, taskTitle, getCachedUrl, className = "thumb-strip" } = {},
+) {
+  const list = el("ul", className);
+  list.setAttribute("aria-label", `Images for ${taskTitle || "task"}`);
+  attachments.forEach((attachment, index) => {
+    const item = el("li", "thumb-item");
+    item.append(
+      createThumbButton(attachment, {
+        index,
+        total: attachments.length,
+        taskId,
+        taskTitle,
+        action: "view-image",
+        getCachedUrl,
+      }),
+    );
+    list.append(item);
+  });
+  return list;
+}
+
+export function renderEditorThumbs(
+  container,
+  draft,
+  { taskTitle = "", getCachedUrl } = {},
+) {
+  container.replaceChildren();
+  container.hidden = draft.length === 0;
+  draft.forEach((attachment, index) => {
+    const item = el("li", "editor-thumb-item");
+    const preview = createThumbButton(attachment, {
+      index,
+      total: draft.length,
+      taskTitle,
+      action: "view-draft-image",
+      getCachedUrl,
+    });
+    const info = el("div", "editor-thumb-info");
+    const name = el("span", "editor-thumb-name", attachment.name || "Image");
+    const dims = el(
+      "span",
+      "small muted editor-thumb-meta",
+      `${attachment.width}×${attachment.height}`,
+    );
+    info.append(name, dims);
+    const remove = el("button", "button quiet danger editor-thumb-remove", "Remove");
+    remove.type = "button";
+    remove.dataset.action = "remove-editor-image";
+    remove.dataset.attachmentId = attachment.id;
+    remove.setAttribute(
+      "aria-label",
+      `Remove image ${index + 1}${attachment.name ? `: ${attachment.name}` : ""}`,
+    );
+    item.append(preview, info, remove);
+    container.append(item);
+  });
+}
+
 export function renderTasks(
   container,
   rows,
   state,
   expanded,
   today = localDate(),
+  { getCachedUrl } = {},
 ) {
   container.replaceChildren();
   if (!rows.length) {
@@ -511,13 +609,33 @@ export function renderTasks(
         ),
       );
       if (todo.completed) meta.append(el("span", "", "Completed"));
+      const attachments = Array.isArray(todo.attachments)
+        ? todo.attachments
+        : [];
+      if (attachments.length > 0) {
+        const imgCount = el("span", "task-image-count");
+        imgCount.append(
+          icon("image"),
+          document.createTextNode(
+            `${attachments.length} ${attachments.length === 1 ? "image" : "images"}`,
+          ),
+        );
+        meta.append(imgCount);
+      }
       main.append(titleButton, meta);
       const actions = el("div", "task-actions");
-      if (todo.description) {
-        const notes = actionButton("notes", "Show notes", "all");
+      const hasNotes = Boolean(todo.description);
+      const hasImages = attachments.length > 0;
+      const showImagesInline = state.view === "calendar" && hasImages;
+      if (hasNotes || (hasImages && !showImagesInline)) {
+        const notes = actionButton(
+          "notes",
+          hasNotes ? "Show notes" : "Show images",
+          hasNotes ? "all" : "image",
+        );
         notes.dataset.taskId = todo.id;
         notes.setAttribute("aria-expanded", String(expanded.has(todo.id)));
-        notes.append(el("span", "action-word", "Notes"));
+        notes.append(el("span", "action-word", hasNotes ? "Notes" : "Images"));
         actions.append(notes);
       }
       if (!todo.completed) {
@@ -535,8 +653,18 @@ export function renderTasks(
       edit.dataset.taskId = todo.id;
       actions.append(edit);
       row.append(check, main, actions);
-      if (expanded.has(todo.id))
+      if (expanded.has(todo.id) && hasNotes)
         row.append(el("p", "task-notes", todo.description));
+      if (hasImages && (showImagesInline || expanded.has(todo.id))) {
+        row.append(
+          createThumbStrip(attachments, {
+            taskId: todo.id,
+            taskTitle: todo.title,
+            getCachedUrl,
+            className: "thumb-strip task-thumbs",
+          }),
+        );
+      }
       list.append(row);
     });
     section.append(list);

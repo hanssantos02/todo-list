@@ -35,6 +35,7 @@ export function createTodo({
     ...validateFields({ title, description, dueDate, priority }),
     completed: false,
     createdAt: new Date().toISOString(),
+    attachments: [],
   };
 }
 

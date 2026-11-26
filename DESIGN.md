@@ -304,7 +304,7 @@ The Calendar destination presents a Sunday–Saturday month grid (Sunday week st
 
 ### Protected Dialogs
 
-Editing, project management, import confirmation, settings, Focus, and mobile navigation use native `<dialog>` and `showModal()`. Ordinary dialogs are at most 580px wide with 24px padding and fit within viewport margins; Focus is at most 760px with 32px padding. A 14px radius and matching veil distinguish focused work. The phone drawer instead fills the viewport height, is square, and is at most 320px wide with a 40px opening to its side. Dialogs support Escape and close controls; app code tracks the opener and restores focus. Editing writes on submission, so Cancel can discard the draft. Focus presents project, task heading, metadata, notes, exit, and complete, without a decorative eyebrow.
+Editing, project management, import confirmation, settings, Focus, and mobile navigation use native `<dialog>` and `showModal()`. Ordinary dialogs are at most 580px wide with 24px padding and fit within viewport margins; Focus is at most 760px with 32px padding. A 14px radius and matching veil distinguish focused work. The phone drawer instead fills the viewport height, is square, and is at most 320px wide with a 40px opening to its side. Dialogs support Escape and close controls; app code tracks the opener and restores focus. Editing writes on submission, so Cancel can discard the draft. Tasks support up to 10 image attachments (lenient storage loads silently drop entries past 10 while strict backup imports reject them). Focus presents project, task heading, metadata, notes, exit, and complete, without a decorative eyebrow.
 
 ### Feedback / Motion
 
