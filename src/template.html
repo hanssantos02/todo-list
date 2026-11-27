@@ -57,6 +57,28 @@
             ><span class="status-dot" aria-hidden="true"></span> A little space
             to think</span
           >
+          <button
+            type="button"
+            id="sync-indicator"
+            class="sync-indicator"
+            data-action="settings"
+            data-sync-state="idle"
+            aria-label="Sync status"
+            title="Sync status"
+            hidden
+          >
+            <span class="sync-indicator-dot" aria-hidden="true"></span>
+            <span
+              id="sync-indicator-text"
+              class="sync-indicator-text"
+              aria-hidden="true"
+            ></span>
+            <span
+              id="sync-indicator-label"
+              class="sr-only"
+              aria-live="polite"
+            ></span>
+          </button>
         </header>
         <main id="main" tabindex="-1">
           <div
@@ -439,6 +461,31 @@
         ><button class="button primary" id="confirm-action">Continue</button>
       </div>
     </dialog>
+    <dialog
+      id="sync-dialog"
+      class="sync-dialog"
+      aria-labelledby="sync-dialog-title"
+    >
+      <div class="dialog-heading">
+        <h2 id="sync-dialog-title"></h2>
+        <button
+          type="button"
+          class="icon-button"
+          data-close
+          aria-label="Close sync dialog"
+        ></button>
+      </div>
+      <div id="sync-dialog-body" class="sync-dialog-body"></div>
+      <p
+        id="sync-dialog-status"
+        class="small muted"
+        role="status"
+        aria-live="polite"
+        hidden
+      ></p>
+      <p id="sync-dialog-error" class="form-error" role="alert" hidden></p>
+      <div id="sync-dialog-actions" class="dialog-footer"></div>
+    </dialog>
     <dialog id="settings-dialog" aria-labelledby="settings-title">
       <div class="dialog-heading">
         <h2 id="settings-title">Make yourself at home.</h2>
@@ -478,6 +525,7 @@
       <section class="settings-section" aria-labelledby="sync-settings-title">
         <h3 id="sync-settings-title">Sync</h3>
         <p id="sync-status">Sync isn't set up in this build.</p>
+        <div id="sync-controls" class="sync-controls" hidden></div>
       </section>
       <section class="settings-section">
         <h3>Your data, in your hands</h3>

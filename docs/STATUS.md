@@ -2,7 +2,7 @@
 
 | Active feature | Status | Next role | Next action |
 |---|---|---|---|
-| F005c · Supabase adapter, sign-in UI and images | PLANNED (Chief) | Builder (Neon) | Build per [F005c.md](features/F005c.md). |
+| F005c · Supabase adapter, sign-in UI and images | DONE (offline) · Opus ×3 | Hans runs 002 + pull_check SQL | Then F005d live two-device check. |
 
 ## Features
 

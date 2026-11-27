@@ -436,6 +436,7 @@ test("createWebpackConfig produces DefinePlugin with only __LEDGER_SYNC_CONFIG__
     url: SYNTHETIC_URL,
     anonKey: SYNTHETIC_PUBLISHABLE_KEY,
   });
+  assert.equal(pubConfig.output.publicPath, "auto");
   assert.ok(!pubDefine.definitions.__LEDGER_SYNC_CONFIG__.includes(":443"));
   assert.ok(
     !pubDefine.definitions.__LEDGER_SYNC_CONFIG__.includes("do-not-bundle-me"),

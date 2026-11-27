@@ -181,6 +181,8 @@ export function createWebpackConfig({
     entry: "./src/index.js",
     output: {
       filename: "main.js",
+      chunkFilename: "[name].[contenthash:8].js",
+      publicPath: "auto",
       path: path.resolve(directory, "dist"),
       clean: true,
     },

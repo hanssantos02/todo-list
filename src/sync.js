@@ -26,6 +26,7 @@ export const BACKOFF_BASE_MS = 1000;
 export const BACKOFF_MAX_MS = 60_000;
 export const PUSH_BATCH_SIZE = 100;
 export const PULL_PAGE_SIZE = 100;
+export const PULL_OVERLAP_MS = 5000;
 
 const ALLOWED_PRIORITIES = new Set(["low", "medium", "high"]);
 const ALLOWED_ATTACHMENT_TYPES = new Set([
@@ -1178,6 +1179,7 @@ export function createSyncEngine({
   debounceMs = SYNC_DEBOUNCE_MS,
   pollIntervalMs = SYNC_POLL_INTERVAL_MS,
   fullReconcileIntervalMs = FULL_RECONCILE_INTERVAL_MS,
+  pullOverlapMs = PULL_OVERLAP_MS,
   backoffBaseMs = BACKOFF_BASE_MS,
   backoffMaxMs = BACKOFF_MAX_MS,
   isBlocked = () => false,
@@ -2557,8 +2559,14 @@ export function createSyncEngine({
       const cursors = stateRes.state.cursors;
       const startAfter = (cursor) => {
         if (fullMode || !cursor) return null;
-        // Reread the last timestamp inclusively by starting at { updated_at, id: "" }.
-        return { updated_at: cursor.updated_at, id: "" };
+        // Overlap incremental pulls by pullOverlapMs (default 5 s) using exact
+        // microsecond arithmetic so transactions stamped earlier by Postgres now()
+        // that commit after a later-stamped row are still picked up.
+        const overlapUs = BigInt(Math.max(0, Math.trunc(pullOverlapMs))) * 1000n;
+        return {
+          updated_at: formatTimestampUs(parseTimestampUs(cursor.updated_at) - overlapUs),
+          id: "",
+        };
       };
       const projectRows = await pullTablePages(
         session,

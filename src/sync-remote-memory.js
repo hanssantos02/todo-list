@@ -87,7 +87,12 @@ export function createMemoryServer({ clock = createFakeClock() } = {}) {
     }
   }
 
-  function commitRow(userId, table, rawRow, { updatedAtOverride = null, allowSameTimestamp = false } = {}) {
+  function commitRow(
+    userId,
+    table,
+    rawRow,
+    { updatedAtOverride = null, allowSameTimestamp = false, txStartStamp = null } = {},
+  ) {
     const bucket = ensureUser(userId);
     const map = table === "projects" ? bucket.projects : bucket.tasks;
     const existing = map.get(rawRow.id);
@@ -96,7 +101,7 @@ export function createMemoryServer({ clock = createFakeClock() } = {}) {
     if (updatedAtOverride !== null) {
       updated_at = canonicalizeTimestamp(updatedAtOverride);
     } else {
-      const stamped = canonicalizeTimestamp(clock.stamp());
+      const stamped = txStartStamp ?? canonicalizeTimestamp(clock.stamp());
       if (existing && !allowSameTimestamp) {
         const minNext = addOneMicrosecond(existing.updated_at);
         updated_at =
@@ -178,7 +183,15 @@ export function createMemoryServer({ clock = createFakeClock() } = {}) {
         throw new SyncError("invalid_data", "pushRows expects an array.");
       }
 
-      const pauseOverride = await maybePause("pushRows", { table, rows: clone(rows) });
+      const nextPauseGate = state.pauseGates.get("pushRows")?.[0];
+      const txStartStamp = nextPauseGate?.stampAtStart
+        ? canonicalizeTimestamp(clock.stamp())
+        : null;
+      const pauseOverride = await maybePause("pushRows", {
+        table,
+        rows: clone(rows),
+        txStartStamp,
+      });
       checkOnline();
 
       const failRule = popFailRule("pushRows");
@@ -209,6 +222,7 @@ export function createMemoryServer({ clock = createFakeClock() } = {}) {
         committed.push(
           commitRow(userId, table, validated[i], {
             allowSameTimestamp: state.allowSameTimestamp,
+            txStartStamp,
           }),
         );
       }
@@ -378,7 +392,7 @@ export function createMemoryServer({ clock = createFakeClock() } = {}) {
               };
       state.failRules.get(method).push(rule);
     };
-    remote.pauseNext = (method) => {
+    remote.pauseNext = (method, { stampAtStart = false } = {}) => {
       if (!state.pauseGates.has(method)) state.pauseGates.set(method, []);
       let resolveWait;
       let rejectWait;
@@ -392,6 +406,7 @@ export function createMemoryServer({ clock = createFakeClock() } = {}) {
       });
       state.pauseGates.get(method).push({
         wait,
+        stampAtStart: Boolean(stampAtStart),
         started: (detail) => resolveStarted(detail),
       });
       return {

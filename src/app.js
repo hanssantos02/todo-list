@@ -58,6 +58,9 @@ import {
   renderWeek,
 } from "./ui.js";
 
+const defaultLoadSyncDialogs = () =>
+  import(/* webpackChunkName: "sync-ui" */ "./sync-dialogs.js");
+
 export function mountApp({
   storage,
   now = () => new Date(),
@@ -65,6 +68,10 @@ export function mountApp({
   prepareImage = defaultPrepareImage,
   syncConfig = defaultSyncConfig(),
   sync = null,
+  auth = null,
+  loadSyncDialogsModule = defaultLoadSyncDialogs,
+  setTimeout: scheduleTimeout = (fn, ms) => window.setTimeout(fn, ms),
+  clearTimeout: cancelTimeout = (id) => window.clearTimeout(id),
 } = {}) {
   const hasSyncConfig = Boolean(
     syncConfig &&
@@ -92,6 +99,8 @@ export function mountApp({
   const attachmentStore = attachments ?? createAttachmentStore();
   const objectUrls = new Map();
   const pendingUrlLoads = new Map();
+  const pendingRemoteDownloads = new Map();
+  const knownMissingAttachments = new Set();
   const urlApi = () =>
     typeof window.URL?.createObjectURL === "function"
       ? window.URL
@@ -132,6 +141,26 @@ export function mountApp({
   let viewerState = null;
   let exporting = false;
   let destroyed = false;
+  let signInSending = false;
+  let signInSentMessage = "";
+  let signInFormError = "";
+  let signInDraftEmail = "";
+  let signInCooldownUntil = 0;
+  let signInCooldownTimer = null;
+  let lastSyncSectionMode = null;
+  let lastIndicatorLabel = "";
+  let lastNotifiedAuthError = null;
+  let activeMergeRequest = null;
+  let syncDialogs = null;
+  let syncDialogsPromise = null;
+  // R3-C-03: after a failed background preload, wait for a user action or `online` before retrying.
+  let syncDialogsPreloadFailed = false;
+  let syncStatusUnsub = null;
+  let syncMergeUnsub = null;
+  let authChangeUnsub = null;
+  let lastAuthUserId = auth?.getUser?.()?.id ?? null;
+  let lastSyncUserId = null;
+  let lastSyncPhase = null;
   const recoveryRaw = initial.raw;
   let storageBlocked = initial.blocked;
   let externalConflict = false,
@@ -149,7 +178,16 @@ export function mountApp({
   const activeProject = () =>
     store.projects.find((project) => project.id === state.projectId) ||
     store.projects[0];
+  const getActiveSyncUserId = () => syncEngine?.getActiveUserId?.() ?? null;
+  const isSignedIn = () => Boolean(auth?.getUser?.() || getActiveSyncUserId());
+  const canDownloadRemoteImages = () =>
+    Boolean(getActiveSyncUserId() && !syncEngine?.getPendingMerge?.());
 
+  const IMAGE_DOWNLOADING_MESSAGE = "Downloading image…";
+  const IMAGE_OFFLINE_MESSAGE = "Image will download when you're online.";
+  const IMAGE_MISSING_MESSAGE = "Image not on this device";
+  const SYNC_CONTROLS_LOAD_ERROR =
+    "Couldn't load sync controls. Reload the page.";
   const getCachedUrl = (id) => objectUrls.get(id) || null;
   function collectActiveAttachmentIds() {
     const active = new Set();
@@ -175,25 +213,102 @@ export function mountApp({
       }
     }
   }
-  async function resolveThumbnailUrl(id) {
-    if (objectUrls.has(id)) return objectUrls.get(id);
-    if (pendingUrlLoads.has(id)) return pendingUrlLoads.get(id);
-    const load = (async () => {
-      try {
-        const blob = await attachmentStore.get(id);
-        if (destroyed || !blob) return null;
-        if (objectUrls.has(id)) return objectUrls.get(id);
-        const url = createBlobUrl(blob);
-        objectUrls.set(id, url);
-        return url;
-      } catch {
-        return null;
-      } finally {
-        pendingUrlLoads.delete(id);
+  function cacheBlobUrl(id, blob) {
+    if (destroyed || !blob) return null;
+    if (!objectUrls.has(id)) {
+      objectUrls.set(id, createBlobUrl(blob));
+    }
+    return objectUrls.get(id);
+  }
+  function downloadAttachmentOnce(id) {
+    if (knownMissingAttachments.has(id)) {
+      return Promise.resolve({ blob: null, offline: false, retryable: false });
+    }
+    if (pendingRemoteDownloads.has(id)) {
+      return pendingRemoteDownloads.get(id);
+    }
+    const userId = getActiveSyncUserId();
+    const noteKnownMissing = () => {
+      if (
+        !destroyed &&
+        userId &&
+        getActiveSyncUserId() === userId &&
+        !syncEngine?.getPendingMerge?.()
+      ) {
+        knownMissingAttachments.add(id);
       }
-    })();
-    pendingUrlLoads.set(id, load);
-    return load;
+    };
+    const request = syncEngine
+      .ensureAttachment(id)
+      .then((blob) => {
+        if (!blob) {
+          noteKnownMissing();
+          return { blob: null, offline: false, retryable: false };
+        }
+        return { blob, offline: false, retryable: false };
+      })
+      .catch((err) => {
+        const code = err?.code;
+        if (code === "invalid_data") {
+          noteKnownMissing();
+          return { blob: null, offline: false, retryable: false };
+        }
+        const offline = code === "offline";
+        const retryable =
+          offline || code === "transient" || code === "access_denied";
+        return { blob: null, offline, retryable };
+      })
+      .finally(() => {
+        pendingRemoteDownloads.delete(id);
+      });
+    pendingRemoteDownloads.set(id, request);
+    return request;
+  }
+  async function resolveThumbnailUrl(id, { onDownloading } = {}) {
+    if (objectUrls.has(id)) {
+      return { url: objectUrls.get(id), offline: false, retryable: false };
+    }
+    if (pendingRemoteDownloads.has(id)) {
+      onDownloading?.();
+      const result = await pendingRemoteDownloads.get(id);
+      return {
+        url: cacheBlobUrl(id, result?.blob),
+        offline: Boolean(result?.offline),
+        retryable: Boolean(result?.retryable),
+      };
+    }
+    let load = pendingUrlLoads.get(id);
+    if (!load) {
+      load = attachmentStore
+        .get(id)
+        .catch(() => null)
+        .finally(() => {
+          pendingUrlLoads.delete(id);
+        });
+      pendingUrlLoads.set(id, load);
+    }
+    const localBlob = await load;
+    if (destroyed) {
+      return { url: null, offline: false, retryable: false };
+    }
+    if (localBlob) {
+      knownMissingAttachments.delete(id);
+      return {
+        url: cacheBlobUrl(id, localBlob),
+        offline: false,
+        retryable: false,
+      };
+    }
+    if (!canDownloadRemoteImages() || knownMissingAttachments.has(id)) {
+      return { url: null, offline: false, retryable: false };
+    }
+    onDownloading?.();
+    const result = await downloadAttachmentOnce(id);
+    return {
+      url: cacheBlobUrl(id, result?.blob),
+      offline: Boolean(result?.offline),
+      retryable: Boolean(result?.retryable),
+    };
   }
   function hydrateThumbnails(container) {
     if (!container) return;
@@ -203,11 +318,24 @@ export function mountApp({
     for (const button of buttons) {
       const id = button.dataset.attachmentId;
       const alt = button.dataset.alt || "";
-      resolveThumbnailUrl(id).then((url) => {
+      resolveThumbnailUrl(id, {
+        onDownloading() {
+          if (destroyed || !button.isConnected) return;
+          button.classList.remove("is-missing");
+          button.classList.add("is-downloading");
+          delete button.dataset.thumbOffline;
+          delete button.dataset.thumbRetry;
+          button.dataset.thumbState = "downloading";
+          button.replaceChildren(
+            el("span", "thumb-status", IMAGE_DOWNLOADING_MESSAGE),
+          );
+        },
+      }).then(({ url, offline, retryable }) => {
         if (destroyed || !button.isConnected) {
           pruneObjectUrls();
           return;
         }
+        button.classList.remove("is-downloading");
         if (url) {
           const img = el("img", "thumb-img");
           img.src = url;
@@ -215,16 +343,55 @@ export function mountApp({
           img.loading = "lazy";
           img.decoding = "async";
           button.classList.remove("is-missing");
+          delete button.dataset.thumbOffline;
+          delete button.dataset.thumbRetry;
           button.dataset.thumbState = "loaded";
           button.replaceChildren(img);
         } else {
           button.classList.add("is-missing");
           button.dataset.thumbState = "missing";
+          if (offline) {
+            button.dataset.thumbOffline = "true";
+          } else {
+            delete button.dataset.thumbOffline;
+          }
+          if (retryable) {
+            button.dataset.thumbRetry = "true";
+          } else {
+            delete button.dataset.thumbRetry;
+          }
           button.replaceChildren(
-            el("span", "thumb-missing", "Image not on this device"),
+            el(
+              "span",
+              "thumb-missing",
+              offline ? IMAGE_OFFLINE_MESSAGE : IMAGE_MISSING_MESSAGE,
+            ),
           );
         }
       });
+    }
+  }
+  function retryPendingImages() {
+    if (destroyed || !canDownloadRemoteImages()) return;
+    for (const selector of [
+      "#tasks",
+      "#focus-attachments",
+      "#edit-images-list",
+    ]) {
+      const container = $(selector);
+      const buttons = container?.querySelectorAll(
+        '.thumb-button[data-thumb-retry="true"]',
+      );
+      if (!buttons?.length) continue;
+      for (const button of buttons) {
+        delete button.dataset.thumbOffline;
+        delete button.dataset.thumbRetry;
+        button.dataset.thumbState = "pending";
+      }
+      hydrateThumbnails(container);
+    }
+    if ($("#image-dialog")?.open && viewerState?.retryableMissing) {
+      renderViewerSlide();
     }
   }
   function editorUnavailableReason() {
@@ -365,6 +532,7 @@ export function mountApp({
     const item = items[index];
     if (!item) return;
     const loadToken = ++viewerState.loadToken;
+    viewerState.retryableMissing = false;
     $("#image-dialog-title").textContent = taskTitle || "Image";
     $("#image-dialog-counter").textContent = `${index + 1} of ${items.length}`;
     $("#image-dialog-name").textContent = item.name || "";
@@ -380,6 +548,8 @@ export function mountApp({
     img.hidden = true;
     missing.hidden = true;
     let blob = null;
+    let offline = false;
+    let retryable = false;
     try {
       blob = await attachmentStore.get(item.id);
     } catch {
@@ -387,14 +557,30 @@ export function mountApp({
     }
     if (destroyed || !viewerState || viewerState.loadToken !== loadToken) return;
     if (blob) {
+      knownMissingAttachments.delete(item.id);
+    } else if (canDownloadRemoteImages() && !knownMissingAttachments.has(item.id)) {
+      missing.textContent = IMAGE_DOWNLOADING_MESSAGE;
+      missing.hidden = false;
+      const result = await downloadAttachmentOnce(item.id);
+      if (destroyed || !viewerState || viewerState.loadToken !== loadToken) return;
+      blob = result.blob;
+      offline = Boolean(result.offline);
+      retryable = Boolean(result.retryable);
+    }
+    if (blob) {
       const url = createBlobUrl(blob);
       viewerState.objectUrl = url;
+      viewerState.retryableMissing = false;
       img.alt = `Image ${index + 1} for ${taskTitle || "task"}`;
       img.src = url;
       img.hidden = false;
       missing.hidden = true;
     } else {
+      viewerState.retryableMissing = Boolean(retryable);
       img.hidden = true;
+      missing.textContent = offline
+        ? IMAGE_OFFLINE_MESSAGE
+        : IMAGE_MISSING_MESSAGE;
       missing.hidden = false;
     }
   }
@@ -410,11 +596,43 @@ export function mountApp({
       trigger: trigger || document.activeElement,
       objectUrl: null,
       loadToken: 0,
+      retryableMissing: false,
     };
     const dialog = $("#image-dialog");
     if (!dialog.open) dialog.showModal();
     $("#image-dialog-close").focus();
     renderViewerSlide();
+  }
+  async function buildLocalBackupFile() {
+    const files = {};
+    let missingImagesCount = 0;
+    const canRead = await attachmentStore.checkAvailable();
+    const seen = new Set();
+    for (const { todo } of allTasks(store.projects)) {
+      for (const att of todo.attachments || []) {
+        if (seen.has(att.id)) continue;
+        seen.add(att.id);
+        if (!canRead) {
+          missingImagesCount += 1;
+          continue;
+        }
+        const blob = await attachmentStore.get(att.id);
+        if (!blob) {
+          missingImagesCount += 1;
+          continue;
+        }
+        const buffer = await blob.arrayBuffer();
+        files[att.id] = {
+          type: blob.type || att.type,
+          data: encodeBase64(new Uint8Array(buffer)),
+        };
+      }
+    }
+    return {
+      json: exportBackup(store.projects, files),
+      filename: `ledger-${localDate(now())}.json`,
+      missingImagesCount,
+    };
   }
   async function handleExport() {
     if (exporting) return;
@@ -426,29 +644,9 @@ export function mountApp({
     status.textContent = "Preparing backup…";
     status.hidden = false;
     try {
-      const files = {};
-      const canRead = await attachmentStore.checkAvailable();
-      if (canRead) {
-        const seen = new Set();
-        for (const { todo } of allTasks(store.projects)) {
-          for (const att of todo.attachments || []) {
-            if (seen.has(att.id)) continue;
-            seen.add(att.id);
-            const blob = await attachmentStore.get(att.id);
-            if (!blob) continue;
-            const buffer = await blob.arrayBuffer();
-            files[att.id] = {
-              type: blob.type || att.type,
-              data: encodeBase64(new Uint8Array(buffer)),
-            };
-          }
-        }
-      }
+      const backup = await buildLocalBackupFile();
       if (!destroyed) {
-        download(
-          exportBackup(store.projects, files),
-          `ledger-${localDate(now())}.json`,
-        );
+        download(backup.json, backup.filename);
       }
     } catch (err) {
       if (!destroyed) {
@@ -845,7 +1043,8 @@ export function mountApp({
     }
   }
   function download(text, name) {
-    const url = createBlobUrl(
+    const api = urlApi();
+    const url = api.createObjectURL(
       new Blob([text], { type: "application/json" }),
     );
     const anchor = el("a");
@@ -854,14 +1053,291 @@ export function mountApp({
     document.body.append(anchor);
     anchor.click();
     anchor.remove();
-    setTimeout(() => revokeBlobUrl(url), 1000);
+    setTimeout(() => {
+      try {
+        api.revokeObjectURL(url);
+      } catch {}
+    }, 1000);
+  }
+  const isInSignInCooldown = () => signInCooldownUntil > now().getTime();
+  function updateSyncIndicator() {
+    const indicator = $("#sync-indicator");
+    if (!indicator) return;
+    if (!isSignedIn()) {
+      indicator.hidden = true;
+      indicator.dataset.syncState = "idle";
+      lastIndicatorLabel = "";
+      return;
+    }
+    const status = syncEngine?.getStatus?.() ?? {};
+    const waiting = status.waiting ?? 0;
+    const pendingMerge =
+      syncEngine?.getPendingMerge?.() ?? activeMergeRequest;
+
+    let stateKey;
+    let fullLabel;
+    let shortLabel;
+    if (pendingMerge) {
+      stateKey = "choice";
+      fullLabel = "Needs your choice";
+      shortLabel = "Needs choice";
+    } else if (status.phase === "error") {
+      stateKey = "error";
+      fullLabel = `Error · ${status.reason || "Sync couldn't finish"}`;
+      shortLabel = "Error";
+    } else if (status.phase === "offline") {
+      stateKey = "offline";
+      fullLabel = `Offline · ${waiting} waiting`;
+      shortLabel = `Offline · ${waiting}`;
+    } else if (status.phase === "syncing") {
+      stateKey = "syncing";
+      fullLabel = "Syncing…";
+      shortLabel = "Syncing…";
+    } else {
+      stateKey = "synced";
+      fullLabel = "Synced";
+      shortLabel = "Synced";
+    }
+
+    indicator.hidden = false;
+    indicator.dataset.syncState = stateKey;
+    indicator.setAttribute("aria-label", fullLabel);
+    indicator.title = fullLabel;
+
+    const textEl = $("#sync-indicator-text");
+    if (textEl) textEl.textContent = shortLabel;
+
+    const liveLabel = $("#sync-indicator-label");
+    if (liveLabel && fullLabel !== lastIndicatorLabel) {
+      liveLabel.textContent = fullLabel;
+      lastIndicatorLabel = fullLabel;
+    }
+  }
+  function showSyncDialogsLoadError() {
+    if (destroyed || !isSignedIn()) return;
+    const statusEl = $("#sync-status");
+    const controls = $("#sync-controls");
+    if (statusEl) {
+      statusEl.textContent = SYNC_CONTROLS_LOAD_ERROR;
+    }
+    if (controls) {
+      delete controls.dataset.syncSectionMode;
+      controls.hidden = true;
+      controls.replaceChildren();
+    }
+    lastSyncSectionMode = "load-error";
   }
   function renderSyncSection() {
-    const status = $("#sync-status");
-    if (!status) return;
-    status.textContent = hasSyncConfig
-      ? "Sign-in will be available in a future update."
-      : "Sync isn't set up in this build.";
+    const statusEl = $("#sync-status");
+    const controls = $("#sync-controls");
+    if (!statusEl) return;
+    if (!auth) {
+      statusEl.textContent = hasSyncConfig
+        ? "Sign-in will be available in a future update."
+        : "Sync isn't set up in this build.";
+      if (controls) {
+        delete controls.dataset.syncSectionMode;
+        controls.hidden = true;
+        controls.replaceChildren();
+      }
+      lastSyncSectionMode = hasSyncConfig ? "legacy" : "unconfigured";
+      return;
+    }
+    if (!controls) return;
+    const user = auth.getUser();
+    if (!user) {
+      statusEl.textContent =
+        "Sign in with an email link to sync your tasks across devices.";
+      controls.hidden = false;
+      const errorText = signInFormError || auth.getError?.() || "";
+      const disabled = signInSending || isInSignInCooldown();
+      if (lastSyncSectionMode === "signed-out" && $("#sync-signin-form")) {
+        const submitButton = $("#sync-signin-submit");
+        if (submitButton) submitButton.disabled = disabled;
+        const statusNote = $("#sync-form-status");
+        if (statusNote) {
+          statusNote.textContent = signInSentMessage;
+          statusNote.hidden = !signInSentMessage;
+        }
+        error("#sync-form-error", errorText);
+        return;
+      }
+      delete controls.dataset.syncSectionMode;
+      lastSyncSectionMode = "signed-out";
+
+      const form = el("form", "sync-signin-form");
+      form.id = "sync-signin-form";
+      form.noValidate = true;
+
+      const label = el("label", "", "Email");
+      label.htmlFor = "sync-email";
+
+      const emailInput = el("input");
+      emailInput.id = "sync-email";
+      emailInput.name = "email";
+      emailInput.type = "email";
+      emailInput.autocomplete = "email";
+      emailInput.placeholder = "you@example.com";
+      emailInput.value = signInDraftEmail;
+      emailInput.setAttribute("aria-describedby", "sync-form-error");
+      label.append(emailInput);
+
+      const submitButton = el(
+        "button",
+        "button primary",
+        "Email me a sign-in link",
+      );
+      submitButton.type = "submit";
+      submitButton.id = "sync-signin-submit";
+      submitButton.disabled = disabled;
+
+      const buttonRow = el("div", "button-row");
+      buttonRow.append(submitButton);
+
+      const statusNote = el("p", "small muted", signInSentMessage);
+      statusNote.id = "sync-form-status";
+      statusNote.hidden = !signInSentMessage;
+      statusNote.setAttribute("role", "status");
+      statusNote.setAttribute("aria-live", "polite");
+
+      const errorNote = el("p", "form-error", errorText);
+      errorNote.id = "sync-form-error";
+      errorNote.hidden = !errorText;
+      errorNote.setAttribute("role", "alert");
+
+      form.append(label, buttonRow, statusNote, errorNote);
+      controls.replaceChildren(form);
+      return;
+    }
+
+    if (syncDialogs) {
+      lastSyncSectionMode = syncDialogs.renderSignedInSection(
+        statusEl,
+        controls,
+        user,
+      );
+    } else {
+      preloadSyncDialogs();
+    }
+  }
+  function clearSignInCooldown() {
+    if (signInCooldownTimer !== null) {
+      cancelTimeout(signInCooldownTimer);
+      signInCooldownTimer = null;
+    }
+  }
+  function updateSyncUi() {
+    updateSyncIndicator();
+    renderSyncSection();
+  }
+  function loadSyncDialogs() {
+    if (syncDialogs) return Promise.resolve(syncDialogs);
+    if (!syncDialogsPromise) {
+      syncDialogsPromise = Promise.resolve()
+        .then(() => loadSyncDialogsModule())
+        .then(({ createSyncDialogs }) => {
+          if (destroyed) {
+            syncDialogsPromise = null;
+            return null;
+          }
+          syncDialogs = createSyncDialogs({
+            $,
+            el,
+            error,
+            download,
+            notify,
+            now,
+            returnFocus,
+            storage: effectiveStorage,
+            buildLocalBackupFile,
+            getAuth: () => auth,
+            getSyncEngine: () => syncEngine,
+            getActiveMerge: () => activeMergeRequest,
+            setActiveMerge: (mergeRequest) => {
+              activeMergeRequest = mergeRequest;
+            },
+            updateSyncUi,
+            isDestroyed: () => destroyed,
+          });
+          syncDialogsPreloadFailed = false;
+          return syncDialogs;
+        })
+        .catch((err) => {
+          syncDialogsPromise = null;
+          syncDialogsPreloadFailed = true;
+          throw err;
+        });
+    }
+    return syncDialogsPromise;
+  }
+  function preloadSyncDialogs() {
+    loadSyncDialogs()
+      .then((dialogs) => {
+        if (!destroyed && dialogs) {
+          renderSyncSection();
+        }
+      })
+      .catch(() => {
+        showSyncDialogsLoadError();
+      });
+  }
+  function openSyncDialog(mode) {
+    if (syncDialogs) {
+      syncDialogs.open(mode);
+      return;
+    }
+    loadSyncDialogs()
+      .then((dialogs) => {
+        if (!destroyed && dialogs) {
+          dialogs.open(mode);
+        }
+      })
+      .catch(() => {
+        showSyncDialogsLoadError();
+      });
+  }
+  function handleMergeNeeded(mergeRequest) {
+    activeMergeRequest = mergeRequest;
+    updateSyncUi();
+    if (!mergeRequest) {
+      syncDialogs?.closeIfMerge();
+      return;
+    }
+    if (
+      syncDialogs?.renderIfOpen(mergeRequest.kind) ||
+      document.querySelector(
+        "#task-dialog[open],#project-dialog[open],#confirm-dialog[open],#image-dialog[open]",
+      )
+    ) {
+      return;
+    }
+    openSyncDialog(mergeRequest.kind);
+  }
+  function handleAuthChange() {
+    if (destroyed) return;
+    const user = auth?.getUser?.() ?? null;
+    const authError = auth?.getError?.() ?? null;
+    const nextUserId = user?.id ?? null;
+    if (!user || nextUserId !== lastAuthUserId) {
+      knownMissingAttachments.clear();
+    }
+    lastAuthUserId = nextUserId;
+    if (!user) {
+      if (!syncEngine?.getPendingMerge?.()) activeMergeRequest = null;
+      syncDialogs?.closeIfOpen();
+    } else {
+      signInSentMessage = "";
+      signInFormError = "";
+      signInCooldownUntil = 0;
+      clearSignInCooldown();
+    }
+    updateSyncUi();
+    if (authError && authError !== lastNotifiedAuthError) {
+      lastNotifiedAuthError = authError;
+      if (!$("#settings-dialog")?.open) notify(authError);
+    } else if (!authError) {
+      lastNotifiedAuthError = null;
+    }
   }
   function settings() {
     error("#data-error", "");
@@ -1039,9 +1515,57 @@ export function mountApp({
       } else if (action === "export-recovery" && recoveryRaw !== null)
         download(recoveryRaw, `ledger-recovery-${localDate(now())}.json`);
       else if (action === "reload") window.location.reload();
+      else if (action.startsWith("sync-")) {
+        syncDialogs?.handleAction(action);
+      }
     } catch (err) {
       notify(err.message);
     }
+  });
+  on($("#settings-dialog"), "input", (event) => {
+    if (event.target?.id === "sync-email") {
+      signInDraftEmail = event.target.value;
+      if (signInFormError) {
+        signInFormError = "";
+        error("#sync-form-error", auth?.getError?.() || "");
+      }
+    }
+  });
+  on($("#settings-dialog"), "submit", (event) => {
+    if (event.target?.id !== "sync-signin-form") return;
+    event.preventDefault();
+    if (!auth || signInSending || isInSignInCooldown()) return;
+    const emailInput = $("#sync-email");
+    const emailValue = emailInput?.value ?? "";
+    signInDraftEmail = emailValue;
+    signInSending = true;
+    signInFormError = "";
+    auth.clearError?.();
+    renderSyncSection();
+    Promise.resolve(auth.signIn(emailValue))
+      .catch(() => ({ ok: false }))
+      .then((result) => {
+        if (destroyed) return;
+        signInSending = false;
+        if (result?.ok) {
+          signInSentMessage =
+            result.message ||
+            "Check your email on this device and open the link.";
+          signInFormError = "";
+          signInCooldownUntil = now().getTime() + 30_000;
+          clearSignInCooldown();
+          signInCooldownTimer = scheduleTimeout(() => {
+            signInCooldownTimer = null;
+            signInCooldownUntil = 0;
+            if (!destroyed) renderSyncSection();
+          }, 30_000);
+        } else {
+          signInSentMessage = "";
+          signInFormError =
+            result?.error || "Couldn't send sign-in link. Try again.";
+        }
+        renderSyncSection();
+      });
   });
   on($("#capture-date"), "change", () => {
     captureDateIsDefault = false;
@@ -1369,6 +1893,10 @@ export function mountApp({
         $("#data-status").textContent = "";
         $("#data-status").hidden = true;
       }
+      if (dialog.id === "sync-dialog") {
+        syncDialogs?.onClose();
+        updateSyncUi();
+      }
       restoreFocus(returnFocus.get(dialog));
     });
     on(dialog, "click", (event) => {
@@ -1620,6 +2148,7 @@ export function mountApp({
   }
   function isTabDirty() {
     if (isDraftDirty()) return true;
+    if ($("#sync-dialog")?.open) return true;
     if (syncEngine?.getPendingMerge?.()) return true;
     return false;
   }
@@ -1642,8 +2171,11 @@ export function mountApp({
     for (const url of objectUrls.values()) revokeBlobUrl(url);
     objectUrls.clear();
     pendingUrlLoads.clear();
+    pendingRemoteDownloads.clear();
+    knownMissingAttachments.clear();
   }
   function handleSyncApplied() {
+    knownMissingAttachments.clear();
     if (!store.projects.some((project) => project.id === state.projectId)) {
       state.projectId = store.projects[0].id;
     }
@@ -1696,7 +2228,7 @@ export function mountApp({
     if ($("#task-dialog").open) updateEditorAttachmentAvailability();
     syncEngine?.onExternalConflict();
   }
-  if (sync) {
+  if (sync || auth) {
     const syncHost = {
       storage: effectiveStorage,
       store,
@@ -1718,11 +2250,49 @@ export function mountApp({
     };
     if (typeof sync === "function") {
       syncEngine = sync(syncHost);
-    } else if (typeof sync === "object") {
+    } else if (sync && typeof sync === "object") {
       syncEngine = createSyncEngine({ ...syncHost, ...sync });
     } else {
       syncEngine = createSyncEngine(syncHost);
     }
+    if (syncEngine) {
+      lastSyncUserId = getActiveSyncUserId();
+      lastSyncPhase = syncEngine.getStatus?.()?.phase ?? null;
+      syncStatusUnsub = syncEngine.onStatus?.((status) => {
+        if (destroyed) return;
+        const activeUserId = getActiveSyncUserId();
+        if (!activeUserId || activeUserId !== lastSyncUserId) {
+          knownMissingAttachments.clear();
+        }
+        lastSyncUserId = activeUserId;
+        const phase = status?.phase ?? syncEngine.getStatus?.()?.phase ?? null;
+        // R3-C-01: "syncing" is not recovery yet; keep the last settled phase through it.
+        const settledPhase = phase === "syncing" ? lastSyncPhase : phase;
+        const recovered =
+          (lastSyncPhase === "offline" || lastSyncPhase === "error") &&
+          settledPhase !== "offline" &&
+          settledPhase !== "error";
+        lastSyncPhase = settledPhase;
+        if (isSignedIn() && !syncDialogs && !syncDialogsPreloadFailed) {
+          preloadSyncDialogs();
+        }
+        updateSyncIndicator();
+        if ($("#settings-dialog")?.open) {
+          renderSyncSection();
+        }
+        if (recovered) {
+          retryPendingImages();
+        }
+      });
+      syncMergeUnsub = syncEngine.onMergeNeeded?.((mergeRequest) => {
+        if (!destroyed) handleMergeNeeded(mergeRequest);
+      });
+    }
+  }
+  let authReady = Promise.resolve();
+  if (auth) {
+    authChangeUnsub = auth.onChange?.(() => handleAuthChange());
+    authReady = Promise.resolve(auth.attachEngine?.(syncEngine)).catch(() => {});
   }
   on(window, "storage", (event) => {
     if (event.key === "todo-projects" || event.key === null) {
@@ -1773,7 +2343,16 @@ export function mountApp({
   };
   on(window, "focus", refreshDay);
   on(document, "visibilitychange", refreshDay);
+  on(window, "online", () => {
+    retryPendingImages();
+    // R3-C-03: a reconnect is a good moment to retry a failed sync-controls load.
+    if (syncDialogsPreloadFailed && isSignedIn() && !syncDialogs) {
+      syncDialogsPreloadFailed = false;
+      preloadSyncDialogs();
+    }
+  });
   draw();
+  updateSyncIndicator();
   const startupReady = (async () => {
     try {
       const ready = await attachmentStore.checkAvailable();
@@ -1808,10 +2387,17 @@ export function mountApp({
     state,
     attachments: attachmentStore,
     sync: syncEngine,
+    auth,
+    authReady,
     startupReady,
     draw,
     destroy() {
       destroyed = true;
+      clearSignInCooldown();
+      syncStatusUnsub?.();
+      syncMergeUnsub?.();
+      authChangeUnsub?.();
+      auth?.destroy?.();
       syncEngine?.destroy();
       listeners.forEach((remove) => remove());
       pendingImport++;
@@ -1822,6 +2408,9 @@ export function mountApp({
       }
       for (const url of objectUrls.values()) revokeBlobUrl(url);
       objectUrls.clear();
+      pendingUrlLoads.clear();
+      pendingRemoteDownloads.clear();
+      knownMissingAttachments.clear();
     },
   };
 }

@@ -31,6 +31,7 @@ import {
   APPLIED_KEY,
   LEDGER_HASH_KEY,
   OUTBOX_KEY,
+  PULL_OVERLAP_MS,
   STATE_KEY_PREFIX,
   STATUS_KEY,
   WRITE_LOCK_NAME,
@@ -1299,7 +1300,7 @@ test("Scenario 12, 13 & 14: timestamp ties across limit-1 pages, equal-stamp bou
   await dev.syncNow();
   assert.equal(dev.appliedCount, appliedBefore);
 
-  // Scenario 14: Delayed transaction committed BEHIND the cursor (earlier timestamp), notifications suppressed!
+  // Scenario 14: Delayed transaction committed BEHIND the cursor beyond the 5 s incremental overlap, notifications suppressed!
   dev.remote.setSuppressHints(true);
   server.injectRow(
     "user-a",
@@ -1317,10 +1318,10 @@ test("Scenario 12, 13 & 14: timestamp ties across limit-1 pages, equal-stamp bou
       position: 0,
       deleted: false,
     },
-    { updated_at: "2026-11-26T09:59:59.000000Z", notify: false },
+    { updated_at: "2026-11-26T09:59:50.000000Z", notify: false },
   );
 
-  // Incremental poll does not see behind cursor yet
+  // Incremental poll does not see behind the 5 s overlap window yet
   await dev.syncNow();
   assert.equal(dev.store.projects[1].todos.length, 0);
 
@@ -1347,7 +1348,7 @@ test("Scenario 12, 13 & 14: timestamp ties across limit-1 pages, equal-stamp bou
       position: 1,
       deleted: false,
     },
-    { updated_at: "2026-11-26T09:59:58.000000Z", notify: false },
+    { updated_at: "2026-11-26T09:59:49.000000Z", notify: false },
   );
   dev.scheduler.setOnline(false);
   dev.scheduler.setOnline(true);
@@ -4018,4 +4019,277 @@ test("R3-B-02: adopt re-checks 'untouched' inside the write lock and falls back 
   assert.ok(disk.includes("t-b"), "the other tab's task is still on disk (adopt did not overwrite it)");
   assert.equal(phone.engine.getPendingMerge()?.kind, "first-signin-merge", "falls back to the merge choice");
   phone.destroy();
+});
+
+test("C-O-05: incremental pull 5 s overlap picks up out-of-order commits behind cursor without moving cursor back or causing no-op churn", async () => {
+  assert.equal(PULL_OVERLAP_MS, 5000);
+
+  const server = createMemoryServer();
+  server.clock.set("2026-11-26T10:00:10.000123Z");
+
+  // Seed shared project on server
+  const devA = createDevice({
+    server,
+    initialProjects: [{ id: "p1", name: "Work", todos: [] }],
+  });
+  await devA.start();
+
+  const devB = createDevice({ server });
+  await devB.start();
+
+  const reader = createDevice({ server });
+  await reader.start();
+  reader.remote.setSuppressHints(true);
+
+  // 1. Device A begins a push for Row A stamped at T1 (tx start time), paused before commit.
+  const gateA = devA.remote.pauseNext("pushRows", { stampAtStart: true });
+  devA.store.mutate("Add Row A", (p) =>
+    addTodoToProject(p[0], { ...createTodo({ title: "Row A (T1)" }), id: "t-a" }),
+  );
+  devA.scheduler.advanceBy(1100);
+  const startedA = await gateA.started;
+  const t1 = startedA.txStartStamp;
+  assert.ok(t1, "paused push captured transaction-start timestamp T1");
+
+  // 2. Clock advances 2 s to T2 > T1; Device B pushes Row B (stamped T2) and reader pulls it.
+  server.clock.advanceMs(2000);
+  devB.store.mutate("Add Row B", (p) =>
+    addTodoToProject(p[0], { ...createTodo({ title: "Row B (T2)" }), id: "t-b" }),
+  );
+  await devB.flushDebounce();
+
+  await reader.syncNow();
+  assert.deepEqual(
+    reader.store.projects[0].todos.map((t) => t.id),
+    ["t-b"],
+  );
+  const stateAfterB = JSON.parse(reader.storage.getItem(`${STATE_KEY_PREFIX}user-a`));
+  const cursorAfterB = stateAfterB.cursors.tasks;
+  assert.equal(cursorAfterB.id, "t-b");
+  const t2 = cursorAfterB.updated_at;
+  assert.equal(compareTimestamps(t1, t2), -1, "Row A stamp T1 is strictly earlier than Row B stamp T2");
+
+  // 3. Row A now commits with its earlier transaction-start stamp T1 (out of commit order).
+  gateA.release();
+  await devA.engine.whenIdle();
+  const serverRowA = server.inspect("user-a").tasks.find((t) => t.id === "t-a");
+  assert.equal(serverRowA.updated_at, t1);
+
+  // 4. Incremental pull on reader (NOT full reconciliation) starts at cursor.updated_at - 5 s
+  //    using exact microsecond arithmetic and picks up Row A!
+  reader.remote.clearTrace();
+  await reader.syncNow();
+  const taskPulls = reader.remote
+    .getTrace()
+    .filter((e) => e.method === "pullSince" && e.table === "tasks");
+  assert.ok(taskPulls.length >= 1);
+  assert.notEqual(taskPulls[0].after, null, "must be an incremental pull, not full reconciliation");
+  assert.equal(taskPulls[0].after.id, "");
+  assert.deepEqual(
+    reader.store.projects[0].todos.map((t) => t.id).sort(),
+    ["t-a", "t-b"],
+    "incremental pull with 5 s overlap must pick up out-of-order Row A",
+  );
+  assert.equal(
+    taskPulls[0].after.updated_at,
+    "2026-11-26T10:00:07.002123Z",
+    "incremental pull starts exactly 5 s (preserving microseconds) before cursor.updated_at",
+  );
+
+  // 5. Persisted cursor never moves backward (stays at max(old, last-seen) = T2).
+  const stateAfterA = JSON.parse(reader.storage.getItem(`${STATE_KEY_PREFIX}user-a`));
+  assert.deepEqual(stateAfterA.cursors.tasks, cursorAfterB);
+
+  // Even if an overlap pull returns ONLY a row older than the persisted cursor, cursor stays at T2.
+  const origPullSince = reader.remote.pullSince;
+  reader.remote.pullSince = async (table, after, limit) => {
+    if (table === "tasks") {
+      return { rows: [serverRowA], more: false };
+    }
+    return origPullSince(table, after, limit);
+  };
+  await reader.syncNow();
+  reader.remote.pullSince = origPullSince;
+  const stateAfterOlderOnly = JSON.parse(reader.storage.getItem(`${STATE_KEY_PREFIX}user-a`));
+  assert.deepEqual(stateAfterOlderOnly.cursors.tasks, cursorAfterB);
+
+  // 6. Re-reading already-known rows is a complete no-op: no apply, no Undo dismiss, no outbox change, no redraw.
+  reader.store.mutate("Local edit with Undo", (p) =>
+    addTodoToProject(p[0], { ...createTodo({ title: "Keep my Undo" }), id: "t-local" }),
+  );
+  await reader.flushDebounce();
+  assert.equal(reader.store.undoAvailable, true, "pure ack keeps Undo available");
+
+  const appliedBefore = reader.appliedCount;
+  const outboxBefore = reader.storage.getItem(OUTBOX_KEY);
+  const cursorBeforeNoop = JSON.parse(
+    reader.storage.getItem(`${STATE_KEY_PREFIX}user-a`),
+  ).cursors.tasks;
+  let ledgerWrites = 0;
+  let outboxWrites = 0;
+  const origSetItem = reader.storage.setItem;
+  reader.storage.setItem = (k, v) => {
+    if (k === STORAGE_KEY) ledgerWrites += 1;
+    if (k === OUTBOX_KEY) outboxWrites += 1;
+    return origSetItem(k, v);
+  };
+
+  reader.remote.clearTrace();
+  await reader.syncNow();
+  reader.storage.setItem = origSetItem;
+
+  assert.ok(
+    reader.remote.getTrace().some((e) => e.method === "pullSince" && e.table === "tasks"),
+    "incremental overlap pull actually ran",
+  );
+  assert.equal(reader.appliedCount, appliedBefore, "no apply or redraw on re-read");
+  assert.equal(reader.store.undoAvailable, true, "Undo not dismissed on re-read");
+  assert.equal(ledgerWrites, 0, "todo-projects not rewritten on re-read");
+  assert.equal(outboxWrites, 0, "outbox untouched on re-read");
+  assert.equal(reader.storage.getItem(OUTBOX_KEY), outboxBefore);
+  assert.deepEqual(
+    JSON.parse(reader.storage.getItem(`${STATE_KEY_PREFIX}user-a`)).cursors.tasks,
+    cursorBeforeNoop,
+  );
+
+  devA.destroy();
+  devB.destroy();
+  reader.destroy();
+});
+
+test("R2-C-06: push ack landing while pull is paging does not downgrade known rows to an older re-read in stageIntoState", async () => {
+  const server = createMemoryServer();
+  server.clock.set("2026-11-26T10:00:00.000000Z");
+
+  const dev = createDevice({
+    server,
+    initialProjects: [
+      {
+        id: "p1",
+        name: "Project v1",
+        todos: [{ ...createTodo({ title: "Task v1" }), id: "t1" }],
+      },
+    ],
+  });
+  await dev.start();
+
+  // Capture the older T1 rows from server (what page 1 of a pull sees before the push ack lands)
+  const initialServer = server.inspect("user-a");
+  const oldProjectRow = structuredClone(initialServer.projects.find((p) => p.id === "p1"));
+  const oldTaskRow = structuredClone(initialServer.tasks.find((t) => t.id === "t1"));
+
+  // Prepare newer T2 rows (simulating a push ack committed while pull is paging) and a T3 row on page 2
+  server.clock.advanceMs(2000);
+  const newProjectRow = server.injectRow("user-a", "projects", {
+    id: "p1",
+    name: "Project v2 (acked)",
+    position: oldProjectRow.position,
+    deleted: false,
+  });
+  const newTaskRow = server.injectRow("user-a", "tasks", {
+    id: "t1",
+    project_id: "p1",
+    title: "Task v2 (acked)",
+    description: oldTaskRow.description,
+    due_date: oldTaskRow.due_date,
+    priority: oldTaskRow.priority,
+    completed: oldTaskRow.completed,
+    created_at: oldTaskRow.created_at,
+    attachments: oldTaskRow.attachments,
+    position: oldTaskRow.position,
+    deleted: false,
+  });
+  server.clock.advanceMs(1000);
+  const page2TaskRow = server.injectRow("user-a", "tasks", {
+    id: "t-page2",
+    project_id: "p1",
+    title: "Arrived on page 2",
+    description: "",
+    due_date: "",
+    priority: "low",
+    completed: false,
+    created_at: "2026-11-26T10:00:03.000Z",
+    attachments: [],
+    position: 1,
+    deleted: false,
+  });
+
+  assert.equal(compareTimestamps(oldProjectRow.updated_at, newProjectRow.updated_at), -1);
+  assert.equal(compareTimestamps(oldTaskRow.updated_at, newTaskRow.updated_at), -1);
+
+  // Intercept pullSince so projects and tasks page 1 return the older T1 re-read, and tasks page 2 pauses
+  const origPullSince = dev.remote.pullSince;
+  let taskPageCalls = 0;
+  let releasePage2;
+  let resolvePage2Started;
+  const page2Started = new Promise((resolve) => {
+    resolvePage2Started = resolve;
+  });
+
+  dev.remote.pullSince = async (table, after, limit) => {
+    if (table === "projects") {
+      return { rows: [structuredClone(oldProjectRow)], more: false };
+    }
+    if (table === "tasks") {
+      taskPageCalls += 1;
+      if (taskPageCalls === 1) {
+        return { rows: [structuredClone(oldTaskRow)], more: true };
+      }
+      resolvePage2Started();
+      await new Promise((resolve) => {
+        releasePage2 = resolve;
+      });
+      return { rows: [structuredClone(page2TaskRow)], more: false };
+    }
+    return origPullSince(table, after, limit);
+  };
+
+  // Start pull; wait until page 1 (with older T1 snapshots) has been fetched and page 2 is paused
+  const pullPromise = dev.syncNow();
+  await page2Started;
+
+  // While pull is paging, a push ack for newer T2 project + task lands in durable state (and matching ledger)
+  const updatedProjects = structuredClone(dev.store.projects);
+  updatedProjects[0].name = "Project v2 (acked)";
+  updatedProjects[0].todos[0].title = "Task v2 (acked)";
+  const serializedLedger = JSON.stringify(updatedProjects);
+  dev.storage.setItem(STORAGE_KEY, serializedLedger);
+  dev.storage.setItem(
+    LEDGER_HASH_KEY,
+    JSON.stringify({ hash: hashLedgerText(serializedLedger), owner: "user-a" }),
+  );
+  dev.store.refreshExternal(updatedProjects, { dismissUndo: false });
+
+  const stateKey = `${STATE_KEY_PREFIX}user-a`;
+  const durableState = JSON.parse(dev.storage.getItem(stateKey));
+  durableState.knownProjects = durableState.knownProjects.map((row) =>
+    row.id === "p1" ? newProjectRow : row,
+  );
+  durableState.knownTasks = durableState.knownTasks.map((row) =>
+    row.id === "t1" ? newTaskRow : row,
+  );
+  dev.storage.setItem(stateKey, JSON.stringify(durableState));
+
+  // Release page 2 -> pullAndApply re-merges fetched older T1 rows onto latest durable T2 state via stageIntoState
+  releasePage2();
+  await pullPromise;
+  await dev.engine.whenIdle();
+  dev.remote.pullSince = origPullSince;
+
+  // Neither project p1 nor task t1 may be downgraded to the older T1 re-read, and page 2's t-page2 is applied
+  assert.equal(dev.store.projects[0].name, "Project v2 (acked)");
+  const t1 = dev.store.projects[0].todos.find((t) => t.id === "t1");
+  const tPage2 = dev.store.projects[0].todos.find((t) => t.id === "t-page2");
+  assert.equal(t1?.title, "Task v2 (acked)");
+  assert.equal(tPage2?.title, "Arrived on page 2");
+
+  const finalState = JSON.parse(dev.storage.getItem(stateKey));
+  const finalProjectRow = finalState.knownProjects.find((row) => row.id === "p1");
+  const finalTaskRow = finalState.knownTasks.find((row) => row.id === "t1");
+  assert.equal(finalProjectRow.updated_at, newProjectRow.updated_at);
+  assert.equal(finalProjectRow.name, "Project v2 (acked)");
+  assert.equal(finalTaskRow.updated_at, newTaskRow.updated_at);
+  assert.equal(finalTaskRow.title, "Task v2 (acked)");
+
+  dev.destroy();
 });

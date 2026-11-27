@@ -938,12 +938,12 @@ function stubPrepareImage(file) {
   });
 }
 
+let urlSpySeq = 0;
 function installUrlSpy() {
-  let seq = 0;
   const created = [];
   const revoked = [];
   window.URL.createObjectURL = () => {
-    const url = `blob:test-${++seq}`;
+    const url = `blob:test-${++urlSpySeq}`;
     created.push(url);
     return url;
   };
@@ -2051,5 +2051,1948 @@ test("R2-B-05 (M1b): task deleted after startup before GC first scan keeps image
 
     app.destroy();
     dom.window.close();
+  }
+});
+
+// ============================================================================
+// F005c: Settings Sync states, header indicator, merge/switch dialogs, images
+// ============================================================================
+
+function createF005cFakeScheduler(startMs = fixed.getTime()) {
+  let currentMs = startMs;
+  let online = true;
+  let nextId = 1;
+  const timers = new Map();
+  const listeners = new Map();
+  return {
+    now: () => currentMs,
+    setTimeout(fn, ms) {
+      const id = nextId++;
+      timers.set(id, { runAt: currentMs + Math.max(0, Number(ms) || 0), fn });
+      return id;
+    },
+    clearTimeout(id) {
+      timers.delete(id);
+    },
+    isOnline: () => online,
+    isVisible: () => true,
+    on(event, fn) {
+      if (!listeners.has(event)) listeners.set(event, new Set());
+      listeners.get(event).add(fn);
+      return () => listeners.get(event)?.delete(fn);
+    },
+    setOnline(val) {
+      const next = Boolean(val);
+      const changed = next !== online;
+      online = next;
+      if (changed) {
+        for (const fn of [...(listeners.get(online ? "online" : "offline") || [])]) fn();
+      }
+    },
+    advanceMs(ms) {
+      currentMs += ms;
+      for (const [id, entry] of [...timers.entries()]) {
+        if (entry.runAt <= currentMs) {
+          timers.delete(id);
+          entry.fn();
+        }
+      }
+    },
+  };
+}
+
+function createFakeAuthHarness({
+  server,
+  initialUser = null,
+  initialError = null,
+  signInResult = { ok: true, message: "Check your email on this device and open the link." },
+} = {}) {
+  let user = initialUser;
+  let err = initialError;
+  let engine = null;
+  let activeRemote = null;
+  const listeners = new Set();
+  const calls = [];
+  const notify = () => {
+    for (const cb of [...listeners]) cb({ user: user ? { ...user } : null, error: err });
+  };
+  return {
+    calls,
+    getRemote: () => activeRemote,
+    auth: {
+      hasConfig: true,
+      attachEngine(eng) {
+        engine = eng;
+        if (user && engine) {
+          activeRemote = server.connect(user.id);
+          return engine.start({ userId: user.id, remote: activeRemote });
+        }
+        return Promise.resolve();
+      },
+      getUser: () => (user ? { ...user } : null),
+      getError: () => err,
+      clearError() {
+        err = null;
+      },
+      onChange(cb) {
+        listeners.add(cb);
+        return () => listeners.delete(cb);
+      },
+      async signIn(email) {
+        calls.push({ method: "signIn", email });
+        return typeof signInResult === "function" ? signInResult(email) : signInResult;
+      },
+      async signOut() {
+        calls.push({ method: "signOut", scope: "local" });
+        user = null;
+        activeRemote = null;
+        engine?.stop();
+        notify();
+        return { ok: true };
+      },
+      async signOutAndRemoveData() {
+        calls.push({ method: "signOutAndRemoveData" });
+        if (engine) {
+          const res = await engine.signOutAndClearLocalData();
+          if (res.deferred) {
+            return { cleared: false, deferred: true, error: "Close the open editor first." };
+          }
+          if (!res.cleared) {
+            return { cleared: false, deferred: false, error: "Could not remove device data." };
+          }
+        }
+        user = null;
+        activeRemote = null;
+        notify();
+        return { cleared: true, deferred: false };
+      },
+      destroy() {
+        listeners.clear();
+      },
+    },
+    async emitSignIn(nextUser) {
+      user = nextUser;
+      err = null;
+      if (engine) {
+        activeRemote = server.connect(nextUser.id);
+        await engine.start({ userId: nextUser.id, remote: activeRemote });
+        await engine.whenIdle();
+      }
+      notify();
+    },
+    emitError(message) {
+      err = message;
+      notify();
+    },
+  };
+}
+
+test("F005c Settings Sync states (unconfigured, signed out + 30s cooldown, signed in, error) and zero network when signed out", async () => {
+  const { createMemoryServer } = await import("../src/sync-remote-memory.js");
+  const { createAuthController } = await import("../src/auth.js");
+  const { SyncError } = await import("../src/sync.js");
+  const network = installFailOnCallNetworkStubs();
+
+  try {
+    // 1. Unconfigured build: unchanged copy, hidden indicator, zero network
+    setup(fixture(), { beforeMount: (win) => network.attachWindow(win) });
+    assert.equal($("#sync-indicator").hidden, true);
+    click('#desktop-sidebar [data-action="settings"]');
+    assert.equal($("#sync-status").textContent, "Sync isn't set up in this build.");
+    assert.equal($("#sync-controls").hidden, true);
+    assert.equal(network.calls, 0);
+    app.destroy();
+    dom.window.close();
+
+    // 2. Configured signed-out with real createAuthController: zero network, loadSupabase NOT called
+    let loadSupabaseCalls = 0;
+    let fakeNowMs = fixed.getTime();
+    let scheduledCooldown = null;
+    const realAuth = createAuthController({
+      config: { url: "https://example.supabase.test", anonKey: "sb_publishable_synthetic01" },
+      loadSupabase: async () => {
+        loadSupabaseCalls += 1;
+        return {
+          createClient: () => ({
+            auth: {
+              initializePromise: Promise.resolve({ error: null }),
+              getSession: async () => ({ data: { session: null }, error: null }),
+              onAuthStateChange: () => ({ data: { subscription: { unsubscribe() {} } } }),
+              signInWithOtp: async () => ({ data: {}, error: null }),
+              signOut: async () => ({ error: null }),
+            },
+          }),
+        };
+      },
+    });
+    setup(fixture(), {
+      beforeMount: (win) => network.attachWindow(win),
+      syncConfig: { url: "https://example.supabase.test", anonKey: "sb_publishable_synthetic01" },
+      auth: realAuth,
+      now: () => new Date(fakeNowMs),
+      setTimeout: (fn, ms) => {
+        scheduledCooldown = { fn, ms };
+        return 42;
+      },
+      clearTimeout: () => {
+        scheduledCooldown = null;
+      },
+    });
+    await app.authReady;
+    assert.equal(loadSupabaseCalls, 0);
+    assert.equal(network.calls, 0);
+    assert.equal($("#sync-indicator").hidden, true);
+
+    click('#desktop-sidebar [data-action="settings"]');
+    assert.equal($("#sync-email").type, "email");
+    assert.equal($("#sync-email").autocomplete, "email");
+    assert.equal($("#sync-signin-submit").textContent, "Email me a sign-in link");
+    assert.equal(loadSupabaseCalls, 0);
+    assert.equal(network.calls, 0);
+
+    // Submitting email sends link, shows PKCE copy, disables button for 30 s
+    input("#sync-email", "hans@example.com");
+    submit("#sync-signin-form");
+    await flush();
+    assert.equal(loadSupabaseCalls, 1);
+    assert.equal(
+      $("#sync-form-status").textContent,
+      "Check your email on this device and open the link.",
+    );
+    assert.equal($("#sync-signin-submit").disabled, true);
+    assert.equal(scheduledCooldown?.ms, 30_000);
+
+    // After 30 s cooldown expires, button re-enables
+    fakeNowMs += 30_000;
+    scheduledCooldown.fn();
+    assert.equal($("#sync-signin-submit").disabled, false);
+
+    app.destroy();
+    dom.window.close();
+
+    // 3. Signed in, relative time refresh, Error + Try again, and both sign-out paths
+    const server = createMemoryServer();
+    const sched = createF005cFakeScheduler(fakeNowMs);
+    let displayOffsetMs = 0;
+    const harness = createFakeAuthHarness({
+      server,
+      initialError: "That sign-in link expired or was opened in another browser. Send a new one.",
+    });
+
+    setup(fixture(), {
+      sync: { scheduler: sched, locks: null },
+      auth: harness.auth,
+      now: () => new Date(sched.now() + displayOffsetMs),
+    });
+    const urls = installUrlSpy();
+
+    // Failed ?code= error is visible in Settings while signed out
+    click('#desktop-sidebar [data-action="settings"]');
+    assert.equal(
+      $("#sync-form-error").textContent,
+      "That sign-in link expired or was opened in another browser. Send a new one.",
+    );
+    click("#settings-dialog [data-close]");
+
+    await harness.emitSignIn({ id: "user-a", email: "hans@example.com" });
+    await flush();
+
+    // Advance clock 2 minutes and open Settings -> relative "Last synced 2 min ago"
+    displayOffsetMs = 2 * 60_000;
+    click('#desktop-sidebar [data-action="settings"]');
+    assert.equal($("#sync-status").textContent, "Synced as h…@example.com");
+    assert.equal($("#sync-last-synced").textContent, "Last synced 2 min ago");
+    displayOffsetMs = 0;
+    assert.equal($("#sync-now").textContent, "Sync now");
+    assert.equal($("#sync-signout").textContent, "Sign out");
+    assert.equal(
+      $("#sync-signout-remove").textContent,
+      "Sign out and remove data from this device",
+    );
+    // Plain copy check: no jargon
+    const settingsText = $("#settings-dialog").textContent;
+    assert.doesNotMatch(settingsText, /sync engine|\bRLS\b|\boutbox\b/i);
+
+    // Error state shows engine reason + Try again, and Try again recovers
+    harness.getRemote().failNext("pullSince", new SyncError("transient", "Sync temporarily unavailable."));
+    click("#sync-now");
+    await app.sync.whenIdle();
+    await flush();
+    assert.equal($("#sync-error-reason").textContent, "Sync temporarily unavailable.");
+    assert.equal($("#sync-retry").textContent, "Try again");
+    click("#sync-retry");
+    await app.sync.whenIdle();
+    await flush();
+    assert.equal($("#sync-error-reason"), null);
+    assert.equal($("#sync-now").textContent, "Sync now");
+
+    // Sign out (keep data) keeps local tasks and hides header indicator
+    click("#sync-signout");
+    await flush();
+    assert.equal(all().length, 1);
+    assert.equal($("#sync-indicator").hidden, true);
+    assert.equal($("#sync-signin-submit").textContent, "Email me a sign-in link");
+
+    // Sign back in and test "Sign out and remove data from this device" (backup + dirty deferral + clear)
+    await harness.emitSignIn({ id: "user-a", email: "hans@example.com" });
+    await flush();
+    click('#desktop-sidebar [data-action="settings"]');
+    click("#sync-signout-remove");
+    assert.equal($("#sync-dialog").open, true);
+    assert.equal($("#sync-signout-backup").textContent, "Download backup");
+
+    // Backup download inside sign-out-remove dialog
+    const createdBefore = urls.created.length;
+    const spy2 = installUrlSpy();
+    click("#sync-signout-backup");
+    await flush();
+    assert.ok(spy2.created.length >= 1 || urls.created.length >= createdBefore);
+    assert.match($("#sync-dialog-status").textContent, /Backup downloaded/);
+
+    // Dirty capture draft defers removal with "Close the open editor first."
+    input("#capture-title", "Unsaved task");
+    click("#sync-signout-confirm");
+    await flush();
+    assert.equal($("#sync-dialog-error").textContent, "Close the open editor first.");
+    assert.ok(harness.auth.getUser());
+    assert.equal(all().length, 1);
+
+    // Clear draft -> removal succeeds and signs out locally
+    input("#capture-title", "");
+    click("#sync-signout-confirm");
+    await flush();
+    assert.equal($("#sync-dialog").open, false);
+    assert.equal(harness.auth.getUser(), null);
+    assert.equal($("#sync-indicator").hidden, true);
+    assert.equal(all().length, 0);
+  } finally {
+    network.restore();
+  }
+});
+
+test("F005c header indicator reflects all five states with aria-label, aria-live, themes, and opens Settings", async () => {
+  const { createMemoryServer } = await import("../src/sync-remote-memory.js");
+  const { SyncError } = await import("../src/sync.js");
+
+  const server = createMemoryServer();
+  const sched = createF005cFakeScheduler();
+  const harness = createFakeAuthHarness({ server });
+
+  // Pre-seed server so device + account both have data -> triggers Needs your choice first
+  server.injectRow("user-a", "projects", {
+    id: "p-account",
+    name: "Account",
+    position: 0,
+    deleted: false,
+  });
+
+  setup(fixture(), {
+    sync: { scheduler: sched, locks: null },
+    auth: harness.auth,
+    now: () => new Date(sched.now()),
+  });
+
+  // Signed out: hidden
+  assert.equal($("#sync-indicator").hidden, true);
+
+  // Sign in -> merge needed -> indicator shows "Needs your choice"
+  await harness.emitSignIn({ id: "user-a", email: "hans@example.com" });
+  await flush();
+  assert.equal($("#sync-indicator").hidden, false);
+  assert.equal($("#sync-indicator").dataset.syncState, "choice");
+  assert.equal($("#sync-indicator").getAttribute("aria-label"), "Needs your choice");
+  assert.equal($("#sync-indicator-label").textContent, "Needs your choice");
+  assert.equal($("#sync-indicator-label").getAttribute("aria-live"), "polite");
+
+  // Dismiss merge with Not now -> stays "Needs your choice"
+  click("#sync-merge-cancel");
+  assert.equal($("#sync-dialog").open, false);
+  assert.equal($("#sync-indicator").getAttribute("aria-label"), "Needs your choice");
+
+  // Clicking indicator opens Settings, where "Choose how to sync" reopens merge dialog
+  click("#sync-indicator");
+  assert.equal($("#settings-dialog").open, true);
+  click("#sync-open-choice");
+  assert.equal($("#sync-dialog").open, true);
+  click("#sync-merge-combine");
+  await flush();
+  await app.sync.whenIdle();
+  await flush();
+
+  // Synced state
+  assert.equal($("#sync-indicator").dataset.syncState, "synced");
+  assert.equal($("#sync-indicator").getAttribute("aria-label"), "Synced");
+
+  // Syncing… state (pause pushRows mid-flight)
+  const gate = harness.getRemote().pauseNext("pushRows");
+  input("#capture-title", "Pausing sync");
+  submit("#capture-form");
+  sched.advanceMs(1100);
+  await gate.started;
+  assert.equal($("#sync-indicator").dataset.syncState, "syncing");
+  assert.equal($("#sync-indicator").getAttribute("aria-label"), "Syncing…");
+  gate.release();
+  await app.sync.whenIdle();
+  await flush();
+
+  // Offline · N waiting state
+  sched.setOnline(false);
+  harness.getRemote().disconnect();
+  input("#capture-title", "Queued offline");
+  submit("#capture-form");
+  assert.equal($("#sync-indicator").dataset.syncState, "offline");
+  assert.equal($("#sync-indicator").getAttribute("aria-label"), "Offline · 1 waiting");
+
+  // Error · reason state
+  harness.getRemote().reconnect();
+  harness.getRemote().failNext("pushRows", new SyncError("quota", "Cloud storage limit reached."));
+  sched.setOnline(true);
+  await flush();
+  await app.sync.whenIdle();
+  await flush();
+  assert.equal($("#sync-indicator").dataset.syncState, "error");
+  assert.equal(
+    $("#sync-indicator").getAttribute("aria-label"),
+    "Error · Cloud storage limit reached.",
+  );
+
+  // Works across Light, Dark, and Pink themes
+  click("#sync-indicator");
+  assert.equal($("#settings-dialog").open, true);
+  for (const themeName of ["light", "dark", "pink"]) {
+    click(`#theme input[value="${themeName}"]`);
+    assert.equal(document.documentElement.dataset.theme, themeName);
+    assert.equal($("#sync-indicator").hidden, false);
+  }
+});
+
+test("F005c first-sign-in merge dialog: combine with collisions, use-account with backup then confirm, and cancel", async () => {
+  const { createMemoryServer } = await import("../src/sync-remote-memory.js");
+
+  // Part A: Combine both keeps collisions as copies
+  {
+    const server = createMemoryServer();
+    server.injectRow("user-a", "projects", {
+      id: "p1",
+      name: "Work on Account",
+      position: 0,
+      deleted: false,
+    });
+    server.injectRow("user-a", "tasks", {
+      id: "t1",
+      project_id: "p1",
+      title: "Account version",
+      description: "",
+      due_date: "2026-10-24",
+      priority: "high",
+      completed: false,
+      created_at: "2026-10-24T10:00:00.000Z",
+      attachments: [],
+      position: 0,
+      deleted: false,
+    });
+    const sched = createF005cFakeScheduler();
+    const harness = createFakeAuthHarness({ server });
+    setup(fixture(), {
+      sync: { scheduler: sched, locks: null },
+      auth: harness.auth,
+      now: () => new Date(sched.now()),
+    });
+
+    await harness.emitSignIn({ id: "user-a", email: "hans@example.com" });
+    await flush();
+
+    assert.equal($("#sync-dialog").open, true);
+    assert.match($("#sync-dialog-body").textContent, /This device and your account both have tasks\./);
+    assert.match($("#sync-dialog-body").textContent, /kept as copies/);
+    assert.equal($("#sync-merge-combine").textContent, "Combine both");
+    assert.equal($("#sync-merge-use-account").textContent, "Use account data on this device");
+    assert.equal($("#sync-merge-cancel").textContent, "Not now");
+
+    // Server changes before clicking Combine -> stale result re-renders dialog with updated account count!
+    server.injectRow("user-a", "tasks", {
+      id: "t-extra-account",
+      project_id: "p1",
+      title: "Arrived during merge prompt",
+      description: "",
+      due_date: "2026-10-24",
+      priority: "low",
+      completed: false,
+      created_at: "2026-10-24T10:05:00.000Z",
+      attachments: [],
+      position: 1,
+      deleted: false,
+    });
+    click("#sync-merge-combine");
+    await flush(6);
+    assert.equal($("#sync-dialog").open, true);
+    assert.match(
+      $("#sync-dialog-status").textContent,
+      /Data changed while you were deciding\. Review the updated summary\./,
+    );
+    assert.match($("#sync-dialog-body").textContent, /In your account: 1 project, 2 tasks\./);
+
+    click("#sync-merge-combine");
+    await flush();
+    await app.sync.whenIdle();
+    await flush();
+
+    assert.equal($("#sync-dialog").open, false);
+    const titles = all().map((t) => t.title);
+    assert.ok(titles.includes("Account version"));
+    assert.ok(titles.includes("Arrived during merge prompt"));
+    assert.ok(titles.includes("A task"));
+
+    app.destroy();
+    dom.window.close();
+  }
+
+  // Part B: Use account data on this device shows backup step first, then confirm adopts with zero remote writes
+  {
+    const server = createMemoryServer();
+    server.injectRow("user-a", "projects", {
+      id: "p-acc",
+      name: "Cloud Only",
+      position: 0,
+      deleted: false,
+    });
+    server.injectRow("user-a", "tasks", {
+      id: "t-acc",
+      project_id: "p-acc",
+      title: "Cloud Task",
+      description: "",
+      due_date: "2026-10-24",
+      priority: "low",
+      completed: false,
+      created_at: "2026-10-24T10:00:00.000Z",
+      attachments: [],
+      position: 0,
+      deleted: false,
+    });
+    const sched = createF005cFakeScheduler();
+    const harness = createFakeAuthHarness({ server });
+    setup(fixture(), {
+      sync: { scheduler: sched, locks: null },
+      auth: harness.auth,
+      now: () => new Date(sched.now()),
+    });
+    const urls = installUrlSpy();
+
+    await harness.emitSignIn({ id: "user-a", email: "hans@example.com" });
+    await flush();
+    assert.equal($("#sync-dialog").open, true);
+
+    click("#sync-merge-use-account");
+    assert.equal($("#sync-merge-backup").textContent, "Download a backup of this device");
+    assert.ok($("#sync-merge-confirm-account"));
+
+    click("#sync-merge-backup");
+    await flush();
+    assert.ok(urls.created.length >= 1);
+    assert.match($("#sync-dialog-status").textContent, /Backup downloaded/);
+
+    harness.getRemote().clearTrace();
+    click("#sync-merge-confirm-account");
+    await flush();
+    await app.sync.whenIdle();
+    await flush();
+
+    assert.equal($("#sync-dialog").open, false);
+    assert.deepEqual(
+      all().map((t) => t.title),
+      ["Cloud Task"],
+    );
+    assert.equal(
+      harness.getRemote().getTrace().filter((e) => e.method === "pushRows").length,
+      0,
+    );
+  }
+});
+
+test("F005c account-switch dialog: backup, dirty deferral, Cancel signs out new account, and Use the new account switches", async () => {
+  const { createMemoryServer } = await import("../src/sync-remote-memory.js");
+  const server = createMemoryServer();
+  server.injectRow("user-b", "projects", {
+    id: "pb1",
+    name: "User B Project",
+    position: 0,
+    deleted: false,
+  });
+  server.injectRow("user-b", "tasks", {
+    id: "tb1",
+    project_id: "pb1",
+    title: "User B Task",
+    description: "",
+    due_date: "2026-10-24",
+    priority: "medium",
+    completed: false,
+    created_at: "2026-10-24T10:00:00.000Z",
+    attachments: [],
+    position: 0,
+    deleted: false,
+  });
+
+  const sched = createF005cFakeScheduler();
+  const harness = createFakeAuthHarness({ server });
+  setup(fixture(), {
+    sync: { scheduler: sched, locks: null },
+    auth: harness.auth,
+    now: () => new Date(sched.now()),
+  });
+  const urls = installUrlSpy();
+
+  // First link device to user-a
+  await harness.emitSignIn({ id: "user-a", email: "a@example.com" });
+  await flush();
+  assert.equal(app.sync.getStatus().phase, "synced");
+
+  // Sign out (keep data) and sign in as user-b -> triggers account-switch dialog
+  await harness.auth.signOut();
+  await harness.emitSignIn({ id: "user-b", email: "b@example.com" });
+  await flush();
+
+  assert.equal($("#sync-dialog").open, true);
+  assert.match($("#sync-dialog-body").textContent, /This device has data from another account\./);
+  assert.equal($("#sync-switch-backup").textContent, "Download backup");
+  assert.equal($("#sync-switch-confirm").textContent, "Use the new account");
+  assert.equal($("#sync-switch-cancel").textContent, "Cancel");
+
+  // Download backup works
+  click("#sync-switch-backup");
+  await flush();
+  assert.ok(urls.created.length >= 1);
+  assert.match($("#sync-dialog-status").textContent, /Backup downloaded/);
+
+  // Dirty draft defers switch with "Close the open editor first."
+  input("#capture-title", "Draft blocking switch");
+  click("#sync-switch-confirm");
+  await flush();
+  assert.equal($("#sync-dialog-error").textContent, "Close the open editor first.");
+  assert.equal(all()[0].title, "A task");
+
+  // Cancel signs out the new account and preserves user-a's data
+  click("#sync-switch-cancel");
+  await flush();
+  assert.equal($("#sync-dialog").open, false);
+  assert.equal(harness.auth.getUser(), null);
+  assert.equal(all()[0].title, "A task");
+
+  // Clear draft, sign in as user-b again, and confirm "Use the new account"
+  input("#capture-title", "");
+  await harness.emitSignIn({ id: "user-b", email: "b@example.com" });
+  await flush();
+  assert.equal($("#sync-dialog").open, true);
+  click("#sync-switch-confirm");
+  await flush();
+  await app.sync.whenIdle();
+  await flush();
+
+  assert.equal($("#sync-dialog").open, false);
+  assert.deepEqual(
+    all().map((t) => t.title),
+    ["User B Task"],
+  );
+});
+
+test("F005c images download on view with placeholder feedback, coalesce per ID, and handle missing/offline", async () => {
+  const { createMemoryServer } = await import("../src/sync-remote-memory.js");
+  const server = createMemoryServer();
+
+  const img1Bytes = new Uint8Array([1, 2, 3, 4]);
+  const imgViewerBytes = new Uint8Array([5, 6, 7, 8]);
+  const seedRemote = server.connect("user-a");
+  await seedRemote.uploadBlob("img-ok", new Blob([img1Bytes], { type: "image/webp" }));
+  await seedRemote.uploadBlob("img-viewer", new Blob([imgViewerBytes], { type: "image/webp" }));
+  await seedRemote.pushRows("projects", [
+    { user_id: "user-a", id: "p1", name: "Stream", position: 0, deleted: false },
+  ]);
+  await seedRemote.pushRows("tasks", [
+    {
+      user_id: "user-a",
+      id: "t1",
+      project_id: "p1",
+      title: "Images task",
+      description: "Check pictures",
+      due_date: "2026-10-24",
+      priority: "high",
+      completed: false,
+      created_at: "2026-10-24T10:00:00.000Z",
+      attachments: [
+        {
+          id: "img-ok",
+          type: "image/webp",
+          width: 400,
+          height: 300,
+          size: img1Bytes.length,
+          name: "ok.webp",
+          createdAt: "2026-10-24T10:00:00.000Z",
+        },
+        {
+          id: "img-missing",
+          type: "image/webp",
+          width: 400,
+          height: 300,
+          size: 4,
+          name: "gone.webp",
+          createdAt: "2026-10-24T10:00:00.000Z",
+        },
+        {
+          id: "img-viewer",
+          type: "image/webp",
+          width: 400,
+          height: 300,
+          size: imgViewerBytes.length,
+          name: "viewer.webp",
+          createdAt: "2026-10-24T10:00:00.000Z",
+        },
+      ],
+      position: 0,
+      deleted: false,
+    },
+  ]);
+
+  const sched = createF005cFakeScheduler();
+  const harness = createFakeAuthHarness({ server });
+  const localAtts = createAttachmentStore({ backend: createMemoryBackend() });
+  setup(undefined, {
+    attachments: localAtts,
+    sync: { scheduler: sched, locks: null },
+    auth: harness.auth,
+    now: () => new Date(sched.now()),
+  });
+  installUrlSpy();
+
+  await harness.emitSignIn({ id: "user-a", email: "hans@example.com" });
+  await flush();
+  assert.equal(all().length, 1);
+
+  // Pause downloadBlob for img-ok so we can inspect "Downloading image…" placeholder
+  const dlGate = harness.getRemote().pauseNext("downloadBlob");
+  harness.getRemote().clearTrace();
+
+  // Expand notes -> triggers thumbnail hydration
+  click('#tasks [data-action="notes"]');
+  await dlGate.started;
+
+  const firstThumb = document.querySelector('#tasks .thumb-button[data-attachment-id="img-ok"]');
+  assert.equal(firstThumb.dataset.thumbState, "downloading");
+  assert.equal(firstThumb.textContent, "Downloading image…");
+
+  // Opening Focus dialog simultaneously coalesces on the same download request for img-ok
+  click('#tasks [data-action="focus"]');
+  await flush();
+  const dlCallsForOk = harness
+    .getRemote()
+    .getTrace()
+    .filter((e) => e.method === "downloadBlob" && e.id === "img-ok");
+  assert.equal(dlCallsForOk.length, 1);
+
+  // Release download -> img-ok loads as <img>, img-missing falls back to "Image not on this device"
+  dlGate.release();
+  await flush(8);
+  assert.equal(firstThumb.dataset.thumbState, "loaded");
+  assert.ok(firstThumb.querySelector("img"));
+
+  const missingThumb = document.querySelector('#tasks .thumb-button[data-attachment-id="img-missing"]');
+  assert.equal(missingThumb.dataset.thumbState, "missing");
+  assert.equal(missingThumb.textContent, "Image not on this device");
+
+  // Close Focus, go offline, delete cached local copy of img-viewer, open viewer -> offline copy
+  click("#focus-dialog [data-close]");
+  await localAtts.delete("img-viewer");
+  sched.setOnline(false);
+  harness.getRemote().disconnect();
+
+  const viewerThumb = document.querySelector('#tasks .thumb-button[data-attachment-id="img-viewer"]');
+  viewerThumb.click();
+  await flush(6);
+  assert.equal($("#image-dialog").open, true);
+  assert.equal($("#image-dialog-missing").hidden, false);
+  assert.equal(
+    $("#image-dialog-missing").textContent,
+    "Image will download when you're online.",
+  );
+
+  // Reconnect and navigate/reopen viewer -> downloads image and displays it
+  click("#image-dialog-close");
+  harness.getRemote().reconnect();
+  sched.setOnline(true);
+  await flush();
+  const viewerGate = harness.getRemote().pauseNext("downloadBlob");
+  viewerThumb.click();
+  await viewerGate.started;
+  assert.equal($("#image-dialog-missing").hidden, false);
+  assert.equal($("#image-dialog-missing").textContent, "Downloading image…");
+  viewerGate.release();
+  await flush(6);
+  assert.equal($("#image-dialog-img").hidden, false);
+  assert.equal($("#image-dialog-missing").hidden, true);
+});
+
+test("F005c C-O-01: offline INITIAL_SESSION(null) followed by TOKEN_REFRESHED starts engine once and shows signed-in UI", async () => {
+  const { createAuthController, AUTH_STORAGE_KEY } = await import("../src/auth.js");
+  const { createMemoryServer } = await import("../src/sync-remote-memory.js");
+
+  const server = createMemoryServer();
+  const sched = createF005cFakeScheduler();
+  const authListeners = [];
+  const startedUsers = [];
+
+  const authStorage = new Map([[AUTH_STORAGE_KEY, '{"access_token":"expired"}']]);
+  const realAuth = createAuthController({
+    config: { url: "https://example.supabase.test", anonKey: "sb_publishable_synthetic01" },
+    storage: {
+      getItem: (k) => (authStorage.has(k) ? authStorage.get(k) : null),
+      setItem: (k, v) => authStorage.set(k, String(v)),
+      removeItem: (k) => authStorage.delete(k),
+    },
+    location: { href: "http://localhost/", origin: "http://localhost", pathname: "/", search: "", hash: "" },
+    history: { state: null, replaceState() {} },
+    createRemote: ({ userId }) => {
+      startedUsers.push(userId);
+      return server.connect(userId);
+    },
+    loadSupabase: async () => ({
+      createClient: () => ({
+        auth: {
+          initializePromise: Promise.resolve({ error: null }),
+          getSession: async () => ({ data: { session: null }, error: null }),
+          onAuthStateChange(cb) {
+            authListeners.push(cb);
+            return { data: { subscription: { unsubscribe() {} } } };
+          },
+          signOut: async () => ({ error: null }),
+        },
+      }),
+    }),
+  });
+
+  setup(fixture(), {
+    sync: { scheduler: sched, locks: null },
+    auth: realAuth,
+    now: () => new Date(sched.now()),
+  });
+  await app.authReady;
+  await flush();
+  assert.equal(authListeners.length, 1);
+
+  // Offline start: INITIAL_SESSION(null) keeps UI signed out and engine unstarted
+  for (const cb of authListeners) cb("INITIAL_SESSION", null);
+  await flush();
+  assert.equal(startedUsers.length, 0);
+  assert.equal($("#sync-indicator").hidden, true);
+
+  // Later token refresh emits TOKEN_REFRESHED(session): engine starts once and UI shows signed in
+  const session = { user: { id: "user-offline-refresh", email: "hans@example.com" } };
+  for (const cb of authListeners) cb("TOKEN_REFRESHED", session);
+  await flush(6);
+  await app.sync.whenIdle();
+  await flush(6);
+
+  assert.deepEqual(startedUsers, ["user-offline-refresh"]);
+  assert.equal($("#sync-indicator").hidden, false);
+  assert.equal($("#sync-indicator").dataset.syncState, "synced");
+
+  click('#desktop-sidebar [data-action="settings"]');
+  await flush(4);
+  assert.equal($("#sync-status").textContent, "Synced as h…@example.com");
+
+  // Second TOKEN_REFRESHED for same user does not restart engine
+  for (const cb of authListeners) cb("TOKEN_REFRESHED", session);
+  await flush();
+  assert.deepEqual(startedUsers, ["user-offline-refresh"]);
+});
+
+test("F005c C-O-02: sign-out and remove dialog warns on waiting/outbox changes with Remove anyway and hides account-copy claim", async () => {
+  const { createMemoryServer } = await import("../src/sync-remote-memory.js");
+  const { OUTBOX_KEY } = await import("../src/sync.js");
+
+  const server = createMemoryServer();
+  const sched = createF005cFakeScheduler();
+  const harness = createFakeAuthHarness({ server });
+
+  setup(fixture(), {
+    sync: { scheduler: sched, locks: null },
+    auth: harness.auth,
+    now: () => new Date(sched.now()),
+  });
+
+  await harness.emitSignIn({ id: "user-a", email: "hans@example.com" });
+  await flush();
+
+  // Case 1: Nothing waiting -> claims "Your account copy stays online." and shows standard confirm label
+  click('#desktop-sidebar [data-action="settings"]');
+  click("#sync-signout-remove");
+  assert.equal($("#sync-dialog").open, true);
+  assert.match($("#sync-dialog-body").textContent, /Your account copy stays online\./);
+  assert.doesNotMatch($("#sync-dialog-body").textContent, /will be lost/);
+  assert.equal($("#sync-signout-confirm").textContent, "Remove data and sign out");
+  click("#sync-signout-cancel");
+
+  // Case 2a: Offline with 1 waiting edit -> singular warning, no online-copy claim, danger button "Remove anyway"
+  sched.setOnline(false);
+  harness.getRemote().disconnect();
+  input("#capture-title", "Unsynced edit 1");
+  submit("#capture-form");
+  await flush();
+  assert.equal(app.sync.getStatus().waiting, 1);
+
+  click('#desktop-sidebar [data-action="settings"]');
+  click("#sync-signout-remove");
+  assert.equal($("#sync-dialog").open, true);
+  assert.match(
+    $("#sync-dialog-body").textContent,
+    /1 change hasn't synced yet and will be lost\. Download a backup first\./,
+  );
+  assert.doesNotMatch($("#sync-dialog-body").textContent, /Your account copy stays online/);
+  assert.equal($("#sync-signout-confirm").textContent, "Remove anyway");
+  click("#sync-signout-cancel");
+
+  // Case 2b: 2 waiting edits -> plural warning, "Remove anyway"
+  input("#capture-title", "Unsynced edit 2");
+  submit("#capture-form");
+  await flush();
+  assert.equal(app.sync.getStatus().waiting, 2);
+
+  click('#desktop-sidebar [data-action="settings"]');
+  click("#sync-signout-remove");
+  assert.match(
+    $("#sync-dialog-body").textContent,
+    /2 changes haven't synced yet and will be lost\. Download a backup first\./,
+  );
+  assert.doesNotMatch($("#sync-dialog-body").textContent, /Your account copy stays online/);
+  assert.equal($("#sync-signout-confirm").textContent, "Remove anyway");
+  click("#sync-signout-cancel");
+
+  // Case 2c: Status shows waiting: 0, but outbox in storage has entries -> still warns & uses "Remove anyway"
+  harness.getRemote().reconnect();
+  sched.setOnline(true);
+  await flush();
+  await app.sync.whenIdle();
+  await flush();
+  assert.equal(app.sync.getStatus().waiting, 0);
+
+  const rawOutbox = JSON.parse(window.localStorage.getItem(OUTBOX_KEY));
+  rawOutbox.entries.push(
+    { table: "tasks", id: "t-orphan-1", rev: "r1" },
+    { table: "tasks", id: "t-orphan-2", rev: "r2" },
+    { table: "tasks", id: "t-orphan-3", rev: "r3" },
+  );
+  window.localStorage.setItem(OUTBOX_KEY, JSON.stringify(rawOutbox));
+
+  click('#desktop-sidebar [data-action="settings"]');
+  click("#sync-signout-remove");
+  assert.match(
+    $("#sync-dialog-body").textContent,
+    /3 changes haven't synced yet and will be lost\. Download a backup first\./,
+  );
+  assert.doesNotMatch($("#sync-dialog-body").textContent, /Your account copy stays online/);
+  assert.equal($("#sync-signout-confirm").textContent, "Remove anyway");
+});
+
+test("F005c C-O-03: missing image does not re-request Storage across redraws and clears on onApplied changes or sign-out", async () => {
+  const { createMemoryServer } = await import("../src/sync-remote-memory.js");
+  const { SyncError } = await import("../src/sync.js");
+
+  const server = createMemoryServer();
+  const seedRemote = server.connect("user-a");
+  await seedRemote.pushRows("projects", [
+    { user_id: "user-a", id: "p1", name: "Stream", position: 0, deleted: false },
+  ]);
+  await seedRemote.pushRows("tasks", [
+    {
+      user_id: "user-a",
+      id: "t1",
+      project_id: "p1",
+      title: "Missing image task",
+      description: "Has missing and error images",
+      due_date: "2026-10-24",
+      priority: "high",
+      completed: false,
+      created_at: "2026-10-24T10:00:00.000Z",
+      attachments: [
+        {
+          id: "img-null",
+          type: "image/webp",
+          width: 400,
+          height: 300,
+          size: 4,
+          name: "null.webp",
+          createdAt: "2026-10-24T10:00:00.000Z",
+        },
+        {
+          id: "img-err",
+          type: "image/webp",
+          width: 400,
+          height: 300,
+          size: 4,
+          name: "err.webp",
+          createdAt: "2026-10-24T10:00:00.000Z",
+        },
+      ],
+      position: 0,
+      deleted: false,
+    },
+  ]);
+
+  const sched = createF005cFakeScheduler();
+  const harness = createFakeAuthHarness({ server });
+  const localAtts = createAttachmentStore({ backend: createMemoryBackend() });
+  setup(undefined, {
+    attachments: localAtts,
+    sync: { scheduler: sched, locks: null },
+    auth: harness.auth,
+    now: () => new Date(sched.now()),
+  });
+  installUrlSpy();
+
+  await harness.emitSignIn({ id: "user-a", email: "hans@example.com" });
+  await flush();
+
+  // Fail downloadBlob for img-err with invalid_data on first call (known-missing applies only to null or invalid_data)
+  const origDownload = harness.getRemote().downloadBlob;
+  let errAttempts = 0;
+  harness.getRemote().downloadBlob = async (id) => {
+    if (id === "img-err") {
+      errAttempts += 1;
+      if (errAttempts === 1) {
+        throw new SyncError("invalid_data", "Corrupt image");
+      }
+    }
+    return origDownload(id);
+  };
+
+  harness.getRemote().clearTrace();
+  click('#tasks [data-action="notes"]');
+  await flush(8);
+
+  const countDownloads = (id) =>
+    harness
+      .getRemote()
+      .getTrace()
+      .filter((e) => e.method === "downloadBlob" && e.id === id).length;
+
+  assert.equal(countDownloads("img-null"), 1);
+  assert.equal(errAttempts, 1);
+
+  // Several redraws and opening the image viewer MUST NOT re-request Storage!
+  app.draw();
+  await flush(6);
+  app.draw();
+  await flush(6);
+  app.draw();
+  await flush(6);
+  document.querySelector('#tasks .thumb-button[data-attachment-id="img-null"]').click();
+  await flush(6);
+  assert.equal($("#image-dialog-missing").textContent, "Image not on this device");
+  click("#image-dialog-close");
+
+  assert.equal(countDownloads("img-null"), 1, "several redraws still produce only one downloadBlob call");
+  assert.equal(errAttempts, 1, "invalid_data error is also cached per session");
+
+  // Upload img-null remotely and push a remote change so onApplied({ changed: true }) clears the set
+  const bytes = new Uint8Array([9, 8, 7, 6]);
+  await seedRemote.uploadBlob("img-null", new Blob([bytes], { type: "image/webp" }));
+  await seedRemote.pushRows("tasks", [
+    {
+      user_id: "user-a",
+      id: "t1",
+      project_id: "p1",
+      title: "Missing image task updated",
+      description: "Has missing and error images",
+      due_date: "2026-10-24",
+      priority: "high",
+      completed: false,
+      created_at: "2026-10-24T10:00:00.000Z",
+      attachments: [
+        {
+          id: "img-null",
+          type: "image/webp",
+          width: 400,
+          height: 300,
+          size: bytes.length,
+          name: "null.webp",
+          createdAt: "2026-10-24T10:00:00.000Z",
+        },
+        {
+          id: "img-err",
+          type: "image/webp",
+          width: 400,
+          height: 300,
+          size: 4,
+          name: "err.webp",
+          createdAt: "2026-10-24T10:00:00.000Z",
+        },
+      ],
+      position: 0,
+      deleted: false,
+    },
+  ]);
+
+  await app.sync.syncNow();
+  await app.sync.whenIdle();
+  await flush(8);
+
+  const loadedThumb = document.querySelector('#tasks .thumb-button[data-attachment-id="img-null"]');
+  assert.equal(loadedThumb.dataset.thumbState, "loaded");
+  assert.ok(loadedThumb.querySelector("img"));
+  assert.equal(countDownloads("img-null"), 2, "retried once after onApplied with changes");
+
+  // Sign out & sign back in clears the missing set as well
+  await localAtts.delete("img-err");
+  await harness.auth.signOut();
+  await flush();
+  await harness.emitSignIn({ id: "user-a", email: "hans@example.com" });
+  await flush();
+  harness.getRemote().clearTrace();
+  app.draw();
+  await flush(8);
+  assert.equal(
+    harness
+      .getRemote()
+      .getTrace()
+      .filter((e) => e.method === "downloadBlob" && e.id === "img-err").length,
+    1,
+    "missing set cleared across sign-out / sign-in",
+  );
+});
+
+test("F005c C-O-04: offline thumbnails and open viewer slide auto-refresh when leaving offline or on window online", async () => {
+  const { createMemoryServer } = await import("../src/sync-remote-memory.js");
+
+  const server = createMemoryServer();
+  const imgThumbBytes = new Uint8Array([11, 22, 33, 44]);
+  const imgSlideBytes = new Uint8Array([55, 66, 77, 88]);
+  const seedRemote = server.connect("user-a");
+  await seedRemote.uploadBlob("img-thumb", new Blob([imgThumbBytes], { type: "image/webp" }));
+  await seedRemote.uploadBlob("img-slide", new Blob([imgSlideBytes], { type: "image/webp" }));
+  await seedRemote.pushRows("projects", [
+    { user_id: "user-a", id: "p1", name: "Stream", position: 0, deleted: false },
+  ]);
+  await seedRemote.pushRows("tasks", [
+    {
+      user_id: "user-a",
+      id: "t1",
+      project_id: "p1",
+      title: "Offline recovery task",
+      description: "Notes",
+      due_date: "2026-10-24",
+      priority: "medium",
+      completed: false,
+      created_at: "2026-10-24T10:00:00.000Z",
+      attachments: [
+        {
+          id: "img-thumb",
+          type: "image/webp",
+          width: 400,
+          height: 300,
+          size: imgThumbBytes.length,
+          name: "thumb.webp",
+          createdAt: "2026-10-24T10:00:00.000Z",
+        },
+        {
+          id: "img-slide",
+          type: "image/webp",
+          width: 400,
+          height: 300,
+          size: imgSlideBytes.length,
+          name: "slide.webp",
+          createdAt: "2026-10-24T10:00:00.000Z",
+        },
+      ],
+      position: 0,
+      deleted: false,
+    },
+  ]);
+
+  const sched = createF005cFakeScheduler();
+  const harness = createFakeAuthHarness({ server });
+  const localAtts = createAttachmentStore({ backend: createMemoryBackend() });
+  setup(undefined, {
+    attachments: localAtts,
+    sync: { scheduler: sched, locks: null },
+    auth: harness.auth,
+    now: () => new Date(sched.now()),
+  });
+  installUrlSpy();
+
+  await harness.emitSignIn({ id: "user-a", email: "hans@example.com" });
+  await flush();
+
+  // Part 1: Go offline, expand notes and open viewer -> both show offline message
+  sched.setOnline(false);
+  harness.getRemote().disconnect();
+  await flush();
+  assert.equal(app.sync.getStatus().phase, "offline");
+
+  click('#tasks [data-action="notes"]');
+  await flush(8);
+  const thumbBtn = document.querySelector('#tasks .thumb-button[data-attachment-id="img-thumb"]');
+  assert.equal(thumbBtn.dataset.thumbState, "missing");
+  assert.equal(thumbBtn.dataset.thumbOffline, "true");
+  assert.equal(thumbBtn.textContent, "Image will download when you're online.");
+
+  document.querySelector('#tasks .thumb-button[data-attachment-id="img-slide"]').click();
+  await flush(6);
+  assert.equal($("#image-dialog").open, true);
+  assert.equal($("#image-dialog-missing").hidden, false);
+  assert.equal(
+    $("#image-dialog-missing").textContent,
+    "Image will download when you're online.",
+  );
+
+  // Sync status leaves "offline" -> thumbnail hydrates AND open viewer slide reloads automatically!
+  harness.getRemote().reconnect();
+  sched.setOnline(true);
+  await flush(10);
+  await app.sync.whenIdle();
+  await flush(10);
+
+  assert.equal(thumbBtn.dataset.thumbState, "loaded");
+  assert.ok(thumbBtn.querySelector("img"));
+  assert.equal($("#image-dialog-img").hidden, false);
+  assert.equal($("#image-dialog-missing").hidden, true);
+
+  // Part 2: window "online" event also refreshes offline thumbnail & open viewer slide
+  click("#image-dialog-close");
+  await localAtts.delete("img-slide");
+  harness.getRemote().disconnect();
+  // Status stays "synced", only remote fails offline -> viewer shows offline message
+  document.querySelector('#tasks .thumb-button[data-attachment-id="img-slide"]').click();
+  await flush(6);
+  assert.equal($("#image-dialog-missing").hidden, false);
+  assert.equal(
+    $("#image-dialog-missing").textContent,
+    "Image will download when you're online.",
+  );
+
+  harness.getRemote().reconnect();
+  window.dispatchEvent(new window.Event("online"));
+  await flush(10);
+  assert.equal($("#image-dialog-img").hidden, false);
+  assert.equal($("#image-dialog-missing").hidden, true);
+});
+
+test("F005c C-O-07: merge dialog handles cancelled resolveMerge without leaving buttons disabled and updates mode on stale kind change", async () => {
+  const { createMemoryServer } = await import("../src/sync-remote-memory.js");
+
+  const server = createMemoryServer();
+  server.injectRow("user-a", "projects", {
+    id: "p-acc",
+    name: "Account",
+    position: 0,
+    deleted: false,
+  });
+  const sched = createF005cFakeScheduler();
+  const harness = createFakeAuthHarness({ server });
+  setup(fixture(), {
+    sync: { scheduler: sched, locks: null },
+    auth: harness.auth,
+    now: () => new Date(sched.now()),
+  });
+
+  await harness.emitSignIn({ id: "user-a", email: "hans@example.com" });
+  await flush();
+  assert.equal($("#sync-dialog").open, true);
+
+  // 1. resolveMerge returns { applied: false, cancelled: true } -> re-renders with error, buttons enabled
+  const origResolve = app.sync.resolveMerge;
+  app.sync.resolveMerge = async () => ({ applied: false, cancelled: true });
+  click("#sync-merge-combine");
+  await flush(6);
+  assert.equal($("#sync-dialog").open, true);
+  assert.ok($("#sync-dialog-error").textContent.trim().length > 0);
+  assert.equal($("#sync-merge-combine").disabled, false);
+  assert.equal($("#sync-merge-cancel").disabled, false);
+
+  // 2. resolveMerge returns { applied: false, stale: true, mergeRequest } with a different kind -> updates mode!
+  app.sync.resolveMerge = async () => ({
+    applied: false,
+    stale: true,
+    mergeRequest: {
+      kind: "account-switch",
+      revision: "rev-switch-2",
+      message: "This device has data from another account.",
+      deviceCounts: { projects: 1, tasks: 1 },
+      confirmLabel: "Use the new account",
+    },
+  });
+  click("#sync-merge-combine");
+  await flush(6);
+  assert.equal($("#sync-dialog").open, true);
+  assert.equal($("#sync-dialog-title").textContent, "Switch accounts?");
+  assert.match(
+    $("#sync-dialog-status").textContent,
+    /Data changed while you were deciding\. Review the updated summary\./,
+  );
+  assert.ok($("#sync-switch-confirm"));
+  assert.equal($("#sync-switch-confirm").disabled, false);
+  app.sync.resolveMerge = origResolve;
+});
+
+test("F005c R2-C-01: loadSyncDialogs failure resets promise, shows reload copy in #sync-status, and renders on retry without unhandled rejections", async () => {
+  const { createMemoryServer } = await import("../src/sync-remote-memory.js");
+  const server = createMemoryServer();
+  const sched = createF005cFakeScheduler();
+  const harness = createFakeAuthHarness({ server });
+
+  let shouldFail = true;
+  let loadCalls = 0;
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+
+  try {
+    setup(fixture(), {
+      sync: { scheduler: sched, locks: null },
+      auth: harness.auth,
+      now: () => new Date(sched.now()),
+      loadSyncDialogsModule: async () => {
+        loadCalls += 1;
+        if (shouldFail) {
+          throw new Error("ChunkLoadError: Loading sync-ui failed");
+        }
+        return import("../src/sync-dialogs.js");
+      },
+    });
+
+    await harness.emitSignIn({ id: "user-a", email: "hans@example.com" });
+    await flush(8);
+    // Additional status event while loader still fails must not cause unhandled rejections
+    await app.sync.syncNow();
+    await flush(8);
+
+    click('#desktop-sidebar [data-action="settings"]');
+    await flush(8);
+
+    assert.equal(unhandled.length, 0, "no unhandled rejections when sync-ui chunk fails");
+    assert.ok(loadCalls >= 1);
+    assert.equal(
+      $("#sync-status").textContent,
+      "Couldn't load sync controls. Reload the page.",
+    );
+    assert.equal($("#sync-controls").hidden, true);
+
+    // Retry once the loader works again -> renders signed-in controls cleanly
+    const callsBeforeRetry = loadCalls;
+    shouldFail = false;
+    click("#settings-dialog [data-close]");
+    click('#desktop-sidebar [data-action="settings"]');
+    await flush(8);
+
+    assert.equal(unhandled.length, 0, "no unhandled rejections on retry");
+    assert.ok(loadCalls > callsBeforeRetry, "loader was called again after reset");
+    assert.equal($("#sync-status").textContent, "Synced as h…@example.com");
+    assert.equal($("#sync-controls").hidden, false);
+    assert.equal($("#sync-now").textContent, "Sync now");
+    assert.equal($("#sync-signout").textContent, "Sign out");
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
+test("F005c R2-C-02: renderSignedInSection updates in place so focus stays on #sync-now across syncing -> synced", async () => {
+  const { createMemoryServer } = await import("../src/sync-remote-memory.js");
+  const server = createMemoryServer();
+  const sched = createF005cFakeScheduler();
+  const harness = createFakeAuthHarness({ server });
+
+  setup(fixture(), {
+    sync: { scheduler: sched, locks: null },
+    auth: harness.auth,
+    now: () => new Date(sched.now()),
+  });
+
+  await harness.emitSignIn({ id: "user-a", email: "hans@example.com" });
+  await flush(6);
+
+  click('#desktop-sidebar [data-action="settings"]');
+  await flush(4);
+  const syncNowButton = $("#sync-now");
+  assert.ok(syncNowButton);
+  syncNowButton.focus();
+  assert.equal(document.activeElement, syncNowButton);
+
+  const gate = harness.getRemote().pauseNext("pullSince");
+  syncNowButton.click();
+  await gate.started;
+  await flush(4);
+
+  assert.equal($("#sync-now"), syncNowButton, "button element is updated in place during syncing");
+  assert.equal(syncNowButton.disabled, true);
+  assert.equal(document.activeElement, syncNowButton, "focus stays on #sync-now while syncing");
+  assert.match($("#sync-last-synced").textContent, /^Syncing…/);
+
+  gate.release();
+  await app.sync.whenIdle();
+  await flush(4);
+
+  assert.equal($("#sync-now"), syncNowButton, "button element stays the same when synced");
+  assert.equal(syncNowButton.disabled, false);
+  assert.equal(document.activeElement, syncNowButton, "focus stays on #sync-now after synced");
+  assert.match($("#sync-last-synced").textContent, /^Last synced/);
+});
+
+test("F005c R2-C-04: transient and access_denied image errors are not marked known-missing and auto-retry on leaving error or reconnect without looping", async () => {
+  const { createMemoryServer } = await import("../src/sync-remote-memory.js");
+  const { SyncError } = await import("../src/sync.js");
+
+  const server = createMemoryServer();
+  const transientBytes = new Uint8Array([1, 3, 5, 7]);
+  const deniedBytes = new Uint8Array([2, 4, 6, 8]);
+  const seedRemote = server.connect("user-a");
+  await seedRemote.uploadBlob("img-transient", new Blob([transientBytes], { type: "image/webp" }));
+  await seedRemote.uploadBlob("img-denied", new Blob([deniedBytes], { type: "image/webp" }));
+  await seedRemote.pushRows("projects", [
+    { user_id: "user-a", id: "p1", name: "Stream", position: 0, deleted: false },
+  ]);
+  await seedRemote.pushRows("tasks", [
+    {
+      user_id: "user-a",
+      id: "t1",
+      project_id: "p1",
+      title: "Retryable image errors task",
+      description: "Notes",
+      due_date: "2026-10-24",
+      priority: "medium",
+      completed: false,
+      created_at: "2026-10-24T10:00:00.000Z",
+      attachments: [
+        {
+          id: "img-transient",
+          type: "image/webp",
+          width: 400,
+          height: 300,
+          size: transientBytes.length,
+          name: "transient.webp",
+          createdAt: "2026-10-24T10:00:00.000Z",
+        },
+        {
+          id: "img-denied",
+          type: "image/webp",
+          width: 400,
+          height: 300,
+          size: deniedBytes.length,
+          name: "denied.webp",
+          createdAt: "2026-10-24T10:00:00.000Z",
+        },
+        {
+          id: "img-invalid",
+          type: "image/webp",
+          width: 400,
+          height: 300,
+          size: 4,
+          name: "invalid.webp",
+          createdAt: "2026-10-24T10:00:00.000Z",
+        },
+      ],
+      position: 0,
+      deleted: false,
+    },
+  ]);
+
+  const sched = createF005cFakeScheduler();
+  const harness = createFakeAuthHarness({ server });
+  const localAtts = createAttachmentStore({ backend: createMemoryBackend() });
+  setup(undefined, {
+    attachments: localAtts,
+    sync: { scheduler: sched, locks: null },
+    auth: harness.auth,
+    now: () => new Date(sched.now()),
+  });
+  installUrlSpy();
+
+  await harness.emitSignIn({ id: "user-a", email: "hans@example.com" });
+  await flush(6);
+
+  let failTransient = true;
+  let failDenied = true;
+  const attempts = { "img-transient": 0, "img-denied": 0, "img-invalid": 0 };
+  const origDownload = harness.getRemote().downloadBlob;
+  harness.getRemote().downloadBlob = async (id) => {
+    if (id in attempts) attempts[id] += 1;
+    if (id === "img-transient" && failTransient) {
+      throw new SyncError("transient", "Service temporarily unavailable");
+    }
+    if (id === "img-denied" && failDenied) {
+      throw new SyncError("access_denied", "Token expired");
+    }
+    if (id === "img-invalid") {
+      throw new SyncError("invalid_data", "Corrupt image");
+    }
+    return origDownload(id);
+  };
+
+  // Put sync engine into error phase first
+  harness.getRemote().failNext("pullSince", new SyncError("transient", "Temporary server error"));
+  await app.sync.syncNow();
+  await app.sync.whenIdle();
+  await flush(6);
+  assert.equal(app.sync.getStatus().phase, "error");
+
+  // Expand notes -> all three images fail once; transient & access_denied are tagged for retry, invalid_data is known-missing
+  click('#tasks [data-action="notes"]');
+  await flush(10);
+
+  const transientThumb = document.querySelector('#tasks .thumb-button[data-attachment-id="img-transient"]');
+  const deniedThumb = document.querySelector('#tasks .thumb-button[data-attachment-id="img-denied"]');
+  const invalidThumb = document.querySelector('#tasks .thumb-button[data-attachment-id="img-invalid"]');
+
+  assert.equal(transientThumb.dataset.thumbState, "missing");
+  assert.equal(transientThumb.dataset.thumbRetry, "true");
+  assert.equal(transientThumb.dataset.thumbOffline, undefined);
+  assert.equal(transientThumb.textContent, "Image not on this device");
+
+  assert.equal(deniedThumb.dataset.thumbState, "missing");
+  assert.equal(deniedThumb.dataset.thumbRetry, "true");
+  assert.equal(deniedThumb.dataset.thumbOffline, undefined);
+  assert.equal(deniedThumb.textContent, "Image not on this device");
+
+  assert.equal(invalidThumb.dataset.thumbState, "missing");
+  assert.equal(invalidThumb.dataset.thumbRetry, undefined);
+  assert.equal(invalidThumb.textContent, "Image not on this device");
+
+  assert.equal(attempts["img-transient"], 1);
+  assert.equal(attempts["img-denied"], 1);
+  assert.equal(attempts["img-invalid"], 1);
+
+  // Open viewer on img-transient while still failing -> shows missing copy, no retry loop
+  transientThumb.click();
+  await flush(8);
+  assert.equal($("#image-dialog").open, true);
+  assert.equal($("#image-dialog-missing").textContent, "Image not on this device");
+  assert.equal(attempts["img-transient"], 2);
+  await flush(8);
+  assert.equal(attempts["img-transient"], 2, "failed download does not loop");
+
+  // Case 1: Leaving error phase (error -> syncing -> synced) auto-retries transient thumb and open viewer slide
+  failTransient = false;
+  await app.sync.syncNow();
+  await app.sync.whenIdle();
+  await flush(10);
+
+  assert.equal(transientThumb.dataset.thumbState, "loaded");
+  assert.ok(transientThumb.querySelector("img"));
+  assert.equal($("#image-dialog-img").hidden, false);
+  assert.equal($("#image-dialog-missing").hidden, true);
+  assert.equal(attempts["img-invalid"], 1, "invalid_data stays known-missing and is not retried");
+
+  // img-denied was retried once when leaving error (still failing) and must not loop
+  const deniedCountAfterErrorExit = attempts["img-denied"];
+  assert.equal(deniedCountAfterErrorExit, 2);
+  assert.equal(deniedThumb.dataset.thumbRetry, "true");
+  await flush(8);
+  assert.equal(attempts["img-denied"], deniedCountAfterErrorExit, "still-failing access_denied does not loop");
+
+  // R3-C-02: an ordinary pass (synced -> syncing -> synced) is not a recovery and must not retry images.
+  assert.equal(app.sync.getStatus().phase, "synced");
+  await app.sync.syncNow();
+  await app.sync.whenIdle();
+  await flush(10);
+  assert.equal(attempts["img-denied"], deniedCountAfterErrorExit, "synced -> synced does not retry images");
+
+  // R3-C-01: a pass that fails again (error -> syncing -> error) is not a recovery either.
+  harness.getRemote().failNext("pullSince", new SyncError("transient", "Temporary server error"));
+  await app.sync.syncNow();
+  await app.sync.whenIdle();
+  await flush(6);
+  assert.equal(app.sync.getStatus().phase, "error");
+  harness.getRemote().failNext("pullSince", new SyncError("transient", "Temporary server error"));
+  await app.sync.syncNow();
+  await app.sync.whenIdle();
+  await flush(10);
+  assert.equal(app.sync.getStatus().phase, "error");
+  assert.equal(attempts["img-denied"], deniedCountAfterErrorExit, "error -> syncing -> error does not retry images");
+
+  // Case 2: Open viewer on img-denied while still failing, then reconnect (window online) auto-retries both thumb and viewer
+  click("#image-dialog-close");
+  deniedThumb.click();
+  await flush(8);
+  assert.equal($("#image-dialog").open, true);
+  assert.equal($("#image-dialog-missing").textContent, "Image not on this device");
+
+  failDenied = false;
+  window.dispatchEvent(new window.Event("online"));
+  await flush(10);
+
+  assert.equal(deniedThumb.dataset.thumbState, "loaded");
+  assert.ok(deniedThumb.querySelector("img"));
+  assert.equal($("#image-dialog-img").hidden, false);
+  assert.equal($("#image-dialog-missing").hidden, true);
+  assert.equal(attempts["img-invalid"], 1, "invalid_data still not retried on reconnect");
+});
+
+test("F005c R2-C-05: <720px topbar CSS overrides are scoped to visible #sync-indicator so signed-out layout matches HEAD", () => {
+  const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+  const mediaMatch = css.match(/@media\s*\(max-width:\s*719px\)\s*\{([\s\S]*?)\n\}/);
+  assert.ok(mediaMatch, "found @media (max-width: 719px) block");
+  const mobileCss = mediaMatch[1];
+
+  assert.doesNotMatch(
+    mobileCss,
+    /\.topbar\s*(?:time\s*)?\{/,
+    "mobile topbar overrides must not apply to unscoped .topbar",
+  );
+  assert.match(
+    mobileCss,
+    /\.topbar:has\(#sync-indicator:not\(\[hidden\]\)\)\s*\{/,
+    "mobile topbar gap/padding scoped to visible #sync-indicator",
+  );
+  assert.match(
+    mobileCss,
+    /\.topbar:has\(#sync-indicator:not\(\[hidden\]\)\)\s+time\s*\{/,
+    "mobile topbar time truncation scoped to visible #sync-indicator",
+  );
+
+  // Unconfigured and signed-out builds keep #sync-indicator hidden
+  setup(fixture());
+  assert.equal($("#sync-indicator").hidden, true);
+});
+
+test("F005c R2-C-06: known-missing images never flash 'Downloading image…' in thumbnails or viewer", async () => {
+  const { createMemoryServer } = await import("../src/sync-remote-memory.js");
+  const server = createMemoryServer();
+  const seedRemote = server.connect("user-a");
+  await seedRemote.pushRows("projects", [
+    { user_id: "user-a", id: "p1", name: "Stream", position: 0, deleted: false },
+  ]);
+  await seedRemote.pushRows("tasks", [
+    {
+      user_id: "user-a",
+      id: "t1",
+      project_id: "p1",
+      title: "Known-missing flash check",
+      description: "Notes",
+      due_date: "2026-10-24",
+      priority: "medium",
+      completed: false,
+      created_at: "2026-10-24T10:00:00.000Z",
+      attachments: [
+        {
+          id: "img-gone",
+          type: "image/webp",
+          width: 400,
+          height: 300,
+          size: 4,
+          name: "gone.webp",
+          createdAt: "2026-10-24T10:00:00.000Z",
+        },
+      ],
+      position: 0,
+      deleted: false,
+    },
+  ]);
+
+  const sched = createF005cFakeScheduler();
+  const harness = createFakeAuthHarness({ server });
+  const localAtts = createAttachmentStore({ backend: createMemoryBackend() });
+  setup(undefined, {
+    attachments: localAtts,
+    sync: { scheduler: sched, locks: null },
+    auth: harness.auth,
+    now: () => new Date(sched.now()),
+  });
+  installUrlSpy();
+
+  await harness.emitSignIn({ id: "user-a", email: "hans@example.com" });
+  await flush(6);
+
+  // First load populates knownMissingAttachments for img-gone
+  click('#tasks [data-action="notes"]');
+  await flush(8);
+  assert.equal(
+    harness.getRemote().getTrace().filter((e) => e.method === "downloadBlob" && e.id === "img-gone").length,
+    1,
+  );
+  harness.getRemote().clearTrace();
+
+  // Observe every DOM mutation on #tasks and #image-dialog-missing to catch any transient flash (kills M9 & M10)
+  const thumbFlashes = [];
+  const viewerFlashes = [];
+  const recordContainsDownloading = (records, bucket) => {
+    for (const rec of records) {
+      for (const node of [...rec.addedNodes, ...rec.removedNodes]) {
+        if ((node.textContent || "").includes("Downloading image…")) {
+          bucket.push(`node:${node.textContent}`);
+        }
+      }
+      if (rec.type === "characterData" && (rec.target.textContent || "").includes("Downloading image…")) {
+        bucket.push(`text:${rec.target.textContent}`);
+      }
+      if (rec.type === "attributes") {
+        const attrVal = rec.target.getAttribute?.(rec.attributeName) || "";
+        if (
+          (rec.attributeName === "data-thumb-state" &&
+            (attrVal === "downloading" || rec.oldValue === "downloading")) ||
+          (rec.attributeName === "class" &&
+            (attrVal.includes("is-downloading") || (rec.oldValue || "").includes("is-downloading")))
+        ) {
+          bucket.push(`attr:${rec.attributeName}=${attrVal}|old=${rec.oldValue}`);
+        }
+      }
+    }
+  };
+
+  const thumbObserver = new window.MutationObserver((records) =>
+    recordContainsDownloading(records, thumbFlashes),
+  );
+  const viewerObserver = new window.MutationObserver((records) =>
+    recordContainsDownloading(records, viewerFlashes),
+  );
+  thumbObserver.observe($("#tasks"), {
+    subtree: true,
+    childList: true,
+    attributes: true,
+    attributeOldValue: true,
+    characterData: true,
+  });
+  viewerObserver.observe($("#image-dialog-missing"), {
+    subtree: true,
+    childList: true,
+    characterData: true,
+  });
+
+  try {
+    // Redrawing must not flash "Downloading image…" on the thumbnail (kills M9)
+    app.draw();
+    await flush(8);
+    const thumb = document.querySelector('#tasks .thumb-button[data-attachment-id="img-gone"]');
+    assert.equal(thumb.dataset.thumbState, "missing");
+    assert.equal(thumb.textContent, "Image not on this device");
+    assert.deepEqual(thumbFlashes, [], "thumbnail never flashes Downloading image… for known-missing ID");
+
+    // Opening the viewer must not flash "Downloading image…" in #image-dialog-missing (kills M10)
+    thumb.click();
+    await flush(8);
+    assert.equal($("#image-dialog").open, true);
+    assert.equal($("#image-dialog-missing").hidden, false);
+    assert.equal($("#image-dialog-missing").textContent, "Image not on this device");
+    assert.deepEqual(viewerFlashes, [], "viewer never flashes Downloading image… for known-missing ID");
+
+    assert.equal(
+      harness.getRemote().getTrace().filter((e) => e.method === "downloadBlob").length,
+      0,
+    );
+  } finally {
+    thumbObserver.disconnect();
+    viewerObserver.disconnect();
+  }
+});
+
+test("F005c R2-C-06: onAccountSwitch revokes active object URLs and clears known-missing attachments", async () => {
+  const { createMemoryServer } = await import("../src/sync-remote-memory.js");
+  const { createSyncEngine } = await import("../src/sync.js");
+
+  // Part 1: Direct onAccountSwitch callback revokes active object URLs and clears knownMissingAttachments
+  // without relying on onApplied, onStatus, or auth.onChange (kills M12)
+  {
+    const server = createMemoryServer();
+    const loadedBytes = new Uint8Array([10, 20, 30, 40]);
+    const laterBytes = new Uint8Array([50, 60, 70, 80]);
+    const seedRemote = server.connect("user-a");
+    await seedRemote.uploadBlob("img-loaded", new Blob([loadedBytes], { type: "image/webp" }));
+    await seedRemote.pushRows("projects", [
+      { user_id: "user-a", id: "p1", name: "Stream", position: 0, deleted: false },
+    ]);
+    await seedRemote.pushRows("tasks", [
+      {
+        user_id: "user-a",
+        id: "t1",
+        project_id: "p1",
+        title: "Account switch cleanup",
+        description: "Notes",
+        due_date: "2026-10-24",
+        priority: "medium",
+        completed: false,
+        created_at: "2026-10-24T10:00:00.000Z",
+        attachments: [
+          {
+            id: "img-loaded",
+            type: "image/webp",
+            width: 400,
+            height: 300,
+            size: loadedBytes.length,
+            name: "loaded.webp",
+            createdAt: "2026-10-24T10:00:00.000Z",
+          },
+          {
+            id: "img-missing",
+            type: "image/webp",
+            width: 400,
+            height: 300,
+            size: laterBytes.length,
+            name: "missing.webp",
+            createdAt: "2026-10-24T10:00:00.000Z",
+          },
+        ],
+        position: 0,
+        deleted: false,
+      },
+    ]);
+
+    const sched = createF005cFakeScheduler();
+    const harness = createFakeAuthHarness({ server });
+    const localAtts = createAttachmentStore({ backend: createMemoryBackend() });
+    let capturedSyncHost = null;
+    setup(undefined, {
+      attachments: localAtts,
+      sync: (syncHost) => {
+        capturedSyncHost = syncHost;
+        return createSyncEngine({ ...syncHost, scheduler: sched, locks: null });
+      },
+      auth: harness.auth,
+      now: () => new Date(sched.now()),
+    });
+    const urls = installUrlSpy();
+
+    await harness.emitSignIn({ id: "user-a", email: "a@example.com" });
+    await flush(6);
+
+    click('#tasks [data-action="notes"]');
+    await flush(8);
+
+    const loadedImg = document.querySelector('#tasks .thumb-button[data-attachment-id="img-loaded"] img');
+    assert.ok(loadedImg, "img-loaded rendered");
+    const activeBlobUrl = loadedImg.src;
+    assert.ok(urls.created.includes(activeBlobUrl));
+    assert.ok(!urls.revoked.includes(activeBlobUrl), "active object URL not yet revoked");
+
+    // Verify img-missing is cached in knownMissingAttachments
+    harness.getRemote().clearTrace();
+    app.draw();
+    await flush(6);
+    assert.equal(
+      harness.getRemote().getTrace().filter((e) => e.method === "downloadBlob" && e.id === "img-missing").length,
+      0,
+    );
+
+    // Upload img-missing now and invoke onAccountSwitch() directly
+    await seedRemote.uploadBlob("img-missing", new Blob([laterBytes], { type: "image/webp" }));
+    capturedSyncHost.onAccountSwitch();
+
+    assert.ok(
+      urls.revoked.includes(activeBlobUrl),
+      "onAccountSwitch revokes active object URLs",
+    );
+
+    // Without any onApplied / onStatus / auth change, redrawing now retries img-missing because onAccountSwitch cleared knownMissingAttachments
+    harness.getRemote().clearTrace();
+    app.draw();
+    await flush(8);
+    assert.equal(
+      harness.getRemote().getTrace().filter((e) => e.method === "downloadBlob" && e.id === "img-missing").length,
+      1,
+      "onAccountSwitch cleared knownMissingAttachments",
+    );
+    const nowLoaded = document.querySelector('#tasks .thumb-button[data-attachment-id="img-missing"]');
+    assert.equal(nowLoaded.dataset.thumbState, "loaded");
+    assert.ok(nowLoaded.querySelector("img"));
+
+    app.destroy();
+    dom.window.close();
+  }
+
+  // Part 2: End-to-end account switch with shared attachment ID revokes user A's URL and downloads user B's blob
+  {
+    const server = createMemoryServer();
+    const bytesA = new Uint8Array([1, 1, 1, 1]);
+    const bytesB = new Uint8Array([9, 9, 9, 9]);
+    const seedA = server.connect("user-a");
+    await seedA.uploadBlob("img-shared", new Blob([bytesA], { type: "image/webp" }));
+    await seedA.pushRows("projects", [
+      { user_id: "user-a", id: "pa", name: "Account A", position: 0, deleted: false },
+    ]);
+    await seedA.pushRows("tasks", [
+      {
+        user_id: "user-a",
+        id: "ta",
+        project_id: "pa",
+        title: "Task A",
+        description: "Notes A",
+        due_date: "2026-10-24",
+        priority: "medium",
+        completed: false,
+        created_at: "2026-10-24T10:00:00.000Z",
+        attachments: [
+          {
+            id: "img-shared",
+            type: "image/webp",
+            width: 400,
+            height: 300,
+            size: bytesA.length,
+            name: "shared.webp",
+            createdAt: "2026-10-24T10:00:00.000Z",
+          },
+        ],
+        position: 0,
+        deleted: false,
+      },
+    ]);
+
+    const seedB = server.connect("user-b");
+    await seedB.uploadBlob("img-shared", new Blob([bytesB], { type: "image/webp" }));
+    await seedB.pushRows("projects", [
+      { user_id: "user-b", id: "pb", name: "Account B", position: 0, deleted: false },
+    ]);
+    await seedB.pushRows("tasks", [
+      {
+        user_id: "user-b",
+        id: "tb",
+        project_id: "pb",
+        title: "Task B",
+        description: "Notes B",
+        due_date: "2026-10-24",
+        priority: "medium",
+        completed: false,
+        created_at: "2026-10-24T10:00:00.000Z",
+        attachments: [
+          {
+            id: "img-shared",
+            type: "image/webp",
+            width: 400,
+            height: 300,
+            size: bytesB.length,
+            name: "shared.webp",
+            createdAt: "2026-10-24T10:00:00.000Z",
+          },
+        ],
+        position: 0,
+        deleted: false,
+      },
+    ]);
+
+    const sched = createF005cFakeScheduler();
+    const harness = createFakeAuthHarness({ server });
+    const localAtts = createAttachmentStore({ backend: createMemoryBackend() });
+    setup(undefined, {
+      attachments: localAtts,
+      sync: { scheduler: sched, locks: null },
+      auth: harness.auth,
+      now: () => new Date(sched.now()),
+    });
+    const urls = installUrlSpy();
+
+    await harness.emitSignIn({ id: "user-a", email: "a@example.com" });
+    await flush(6);
+    click('#tasks [data-action="notes"]');
+    await flush(8);
+    const urlA = document.querySelector('#tasks .thumb-button[data-attachment-id="img-shared"] img')?.src;
+    assert.ok(urlA);
+
+    await harness.auth.signOut();
+    await harness.emitSignIn({ id: "user-b", email: "b@example.com" });
+    await flush(6);
+    assert.equal($("#sync-dialog").open, true);
+    click("#sync-switch-confirm");
+    await flush(6);
+    await app.sync.whenIdle();
+    await flush(8);
+
+    assert.ok(urls.revoked.includes(urlA), "user A's object URL revoked on account switch");
+    click('#tasks [data-action="notes"]');
+    await flush(8);
+    const urlB = document.querySelector('#tasks .thumb-button[data-attachment-id="img-shared"] img')?.src;
+    assert.ok(urlB);
+    assert.notEqual(urlB, urlA, "user B renders its own freshly downloaded blob URL");
   }
 });

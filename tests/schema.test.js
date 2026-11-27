@@ -1,4 +1,4 @@
-import test from "node:test";
+import test, { describe } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
@@ -8,6 +8,14 @@ const migrationSql = readFileSync(
 );
 const rlsCheckSql = readFileSync(
   new URL("../supabase/tests/rls_check.sql", import.meta.url),
+  "utf8",
+);
+const pullFunctionsSql = readFileSync(
+  new URL("../supabase/migrations/002_pull_functions.sql", import.meta.url),
+  "utf8",
+);
+const pullCheckSql = readFileSync(
+  new URL("../supabase/tests/pull_check.sql", import.meta.url),
   "utf8",
 );
 
@@ -707,4 +715,221 @@ test("rls_check.sql is rollback-only, switches roles safely, and aligns notices 
   assert.ok(emitted.includes("a_projects_delete_denied"));
   assert.ok(emitted.includes("a_tasks_delete_denied"));
   assert.ok(emitted.includes("a_storage_own_delete"));
+});
+
+function verifyPullFunctionsContract(sql) {
+  const statements = splitStatements(sql);
+  assert.ok(statements.length > 0, "002 migration must contain SQL statements");
+  assert.equal(statements[0].toUpperCase(), "BEGIN", "002 migration must start with BEGIN;");
+  assert.equal(
+    statements.at(-1).toUpperCase(),
+    "COMMIT",
+    "002 migration must end with COMMIT;",
+  );
+  assert.doesNotMatch(
+    stripSqlComments(sql),
+    /pg_catalog\.(greatest|least|coalesce|nullif)\s*\(/i,
+    "002 migration must never schema-qualify SQL keywords",
+  );
+
+  for (const [fnName, table] of [
+    ["public.ledger_pull_projects", "public.projects"],
+    ["public.ledger_pull_tasks", "public.tasks"],
+  ]) {
+    const fnEsc = fnName.replace(".", "\\.");
+    const tblEsc = table.replace(".", "\\.");
+    const fnStmt = statements.find((s) =>
+      new RegExp(
+        `^CREATE OR REPLACE FUNCTION ${fnEsc}\\s*\\(\\s*after_ts timestamptz,\\s*after_id text,\\s*lim integer\\s*\\)`,
+        "i",
+      ).test(normalizeSqlTokenSpacing(s)),
+    );
+    assert.ok(fnStmt, `missing CREATE OR REPLACE FUNCTION ${fnName}(after_ts timestamptz, after_id text, lim integer)`);
+
+    const norm = normalizeSqlTokenSpacing(fnStmt);
+    assert.match(
+      norm,
+      new RegExp(`\\bRETURNS SETOF ${tblEsc}\\b`, "i"),
+      `${fnName} must RETURNS SETOF ${table}`,
+    );
+    assert.match(norm, /\bLANGUAGE sql\b/i, `${fnName} must be LANGUAGE sql`);
+    assert.match(norm, /\bSTABLE\b/i, `${fnName} must be STABLE`);
+    assert.match(norm, /\bSECURITY INVOKER\b/i, `${fnName} must be SECURITY INVOKER`);
+    assert.doesNotMatch(norm, /\bSECURITY DEFINER\b/i, `${fnName} must not be SECURITY DEFINER`);
+    assert.match(norm, /\bSET search_path\s*=\s*''/i, `${fnName} must SET search_path = ''`);
+
+    const bodyMatch = norm.match(/\bAS\s+\$([A-Za-z_][A-Za-z0-9_]*)?\$([\s\S]+)\$\1\$$/i);
+    assert.ok(bodyMatch, `${fnName} must have a dollar-quoted SQL body`);
+    const body = bodyMatch[2];
+
+    assert.match(
+      body,
+      new RegExp(`\\bFROM ${tblEsc}\\b`, "i"),
+      `${fnName} body must query ${table} explicitly`,
+    );
+
+    const whereMatch = body.match(/\bWHERE\s+([\s\S]+?)\bORDER BY\b/i);
+    assert.ok(whereMatch, `${fnName} body must have WHERE ... ORDER BY`);
+    const whereClause = whereMatch[1];
+    assert.match(whereClause, /\bafter_ts IS NULL\b/i, `${fnName} WHERE must handle after_ts IS NULL`);
+    assert.match(whereClause, /\bupdated_at\s*>\s*after_ts\b/i, `${fnName} WHERE must filter updated_at > after_ts`);
+    assert.match(
+      whereClause,
+      /\bupdated_at\s*=\s*after_ts\s+AND\s+(?:[a-z_]+\.)?id\s+COLLATE\s+"C"\s*>\s*(?:after_id|COALESCE\(after_id,\s*''\))\s+COLLATE\s+"C"/i,
+      `${fnName} WHERE must break ties with COLLATE "C" on both sides of id > after_id`,
+    );
+
+    const orderMatch = body.match(/\bORDER BY\s+([\s\S]+?)\bLIMIT\b/i);
+    assert.ok(orderMatch, `${fnName} body must have ORDER BY ... LIMIT`);
+    const orderClause = orderMatch[1];
+    assert.match(
+      orderClause,
+      /^(?:[a-z_]+\.)?updated_at(?:\s+ASC)?,\s*(?:[a-z_]+\.)?id\s+COLLATE\s+"C"(?:\s+ASC)?\s*$/i,
+      `${fnName} ORDER BY must sort by updated_at, id COLLATE "C"`,
+    );
+
+    const limitMatch = body.match(/\bLIMIT\s+([\s\S]+?);?\s*$/i);
+    assert.ok(limitMatch, `${fnName} body must have LIMIT`);
+    const limitExpr = limitMatch[1].trim();
+    assert.match(
+      limitExpr,
+      /^(?:LEAST\(\s*GREATEST\(\s*(?:lim|COALESCE\(lim,\s*\d+\))\s*,\s*1\s*\)\s*,\s*1000\s*\)|GREATEST\(\s*LEAST\(\s*(?:lim|COALESCE\(lim,\s*\d+\))\s*,\s*1000\s*\)\s*,\s*1\s*\))$/i,
+      `${fnName} LIMIT must clamp lim to 1..1000`,
+    );
+
+    const revokeIdx = statements.findIndex((s) =>
+      new RegExp(
+        `^REVOKE ALL ON FUNCTION ${fnEsc}\\(timestamptz, text, integer\\) FROM PUBLIC, anon(?:, authenticated)?$`,
+        "i",
+      ).test(normalizeSqlTokenSpacing(s)),
+    );
+    const grantIdx = statements.findIndex((s) =>
+      new RegExp(
+        `^GRANT EXECUTE ON FUNCTION ${fnEsc}\\(timestamptz, text, integer\\) TO authenticated$`,
+        "i",
+      ).test(normalizeSqlTokenSpacing(s)),
+    );
+    assert.ok(revokeIdx !== -1, `missing REVOKE ALL on ${fnName}`);
+    assert.ok(grantIdx !== -1, `missing GRANT EXECUTE TO authenticated on ${fnName}`);
+    assert.ok(revokeIdx < grantIdx, `REVOKE must precede GRANT on ${fnName}`);
+    assert.ok(
+      !statements.some((s) =>
+        new RegExp(`^GRANT\\b.*\\b${fnEsc}\\b.*\\bTO\\b.*\\b(anon|PUBLIC)\\b`, "i").test(s),
+      ),
+      `${fnName} must never grant EXECUTE to anon or PUBLIC`,
+    );
+  }
+}
+
+describe("002_pull_functions.sql & pull_check.sql", () => {
+  test("002_pull_functions.sql satisfies invoker, search_path, COLLATE C, clamp, and grant rules", () => {
+    verifyPullFunctionsContract(pullFunctionsSql);
+  });
+
+  test("002 static checks reject SECURITY DEFINER, missing search_path, missing COLLATE C, bad grants, bad clamp, or pg_catalog SQL keywords", () => {
+    const cases = [
+      [
+        "SECURITY DEFINER instead of INVOKER",
+        /SECURITY INVOKER/,
+        pullFunctionsSql.replace("SECURITY INVOKER", "SECURITY DEFINER"),
+      ],
+      [
+        "non-empty search_path",
+        /SET search_path = ''/,
+        pullFunctionsSql.replace("SET search_path = ''", "SET search_path = public"),
+      ],
+      [
+        "missing COLLATE C in WHERE",
+        /WHERE must break ties with COLLATE "C"/,
+        pullFunctionsSql.replace(
+          'p.id COLLATE "C" > COALESCE(after_id, \'\') COLLATE "C"',
+          "p.id > COALESCE(after_id, '')",
+        ),
+      ],
+      [
+        "missing COLLATE C in ORDER BY",
+        /ORDER BY must sort by updated_at, id COLLATE "C"/,
+        pullFunctionsSql.replace('ORDER BY t.updated_at ASC, t.id COLLATE "C" ASC', "ORDER BY t.updated_at ASC, t.id ASC"),
+      ],
+      [
+        "missing lim clamp",
+        /LIMIT must clamp lim to 1\.\.1000/,
+        pullFunctionsSql.replace("LIMIT LEAST(GREATEST(COALESCE(lim, 100), 1), 1000);", "LIMIT lim;"),
+      ],
+      [
+        "missing REVOKE ALL",
+        /missing REVOKE ALL on public\.ledger_pull_projects/,
+        pullFunctionsSql.replace(
+          "REVOKE ALL ON FUNCTION public.ledger_pull_projects(timestamptz, text, integer) FROM PUBLIC, anon, authenticated;",
+          "",
+        ),
+      ],
+      [
+        "granting EXECUTE to anon",
+        /never grant EXECUTE to anon or PUBLIC/,
+        `${pullFunctionsSql.replace(
+          "COMMIT;",
+          "GRANT EXECUTE ON FUNCTION public.ledger_pull_tasks(timestamptz, text, integer) TO anon;\nCOMMIT;",
+        )}`,
+      ],
+      [
+        "schema-qualified pg_catalog.greatest",
+        /never schema-qualify SQL keywords/,
+        pullFunctionsSql.replace("GREATEST(", "pg_catalog.greatest("),
+      ],
+    ];
+
+    for (const [label, expectedError, mutated] of cases) {
+      assert.notEqual(mutated, pullFunctionsSql, `mutation "${label}" must alter the SQL`);
+      assert.throws(
+        () => verifyPullFunctionsContract(mutated),
+        expectedError,
+        `expected 002 static check to reject: ${label}`,
+      );
+    }
+  });
+
+  test("pull_check.sql is rollback-only, checks B isolation and bytewise lim=1 tie paging, and aligns PASS notices with summary", () => {
+    const statements = splitStatements(pullCheckSql);
+    assert.equal(statements[0].toUpperCase(), "BEGIN");
+    assert.ok(
+      !statements.some((s) => s.toUpperCase() === "COMMIT"),
+      "pull_check.sql must never COMMIT",
+    );
+    const rollbackIndex = statements.findIndex((s) => s.toUpperCase() === "ROLLBACK");
+    assert.ok(rollbackIndex > 0, "pull_check.sql must ROLLBACK");
+    assert.equal(
+      rollbackIndex,
+      statements.length - 2,
+      "pull_check.sql must finish with ROLLBACK followed by one read-only summary SELECT",
+    );
+    assert.match(statements.at(-1), /^SELECT\b/i);
+    assert.doesNotMatch(
+      stripSqlComments(pullCheckSql),
+      /pg_catalog\.(greatest|least|coalesce|nullif)\s*\(/i,
+      "pull_check.sql must not schema-qualify SQL keywords",
+    );
+
+    const roleSwitches = statements.filter((s) => /^SET LOCAL ROLE authenticated$/i.test(s));
+    assert.equal(roleSwitches.length, 2, "expected 2 role switches (user A -> user B)");
+
+    // Checks bytewise tie IDs and lim = 1 paging on both functions
+    for (const id of ["a-b", "aB", "a_b", "ab"]) {
+      assert.ok(pullCheckSql.includes(`'${id}'`), `pull_check.sql must include tie ID ${id}`);
+    }
+    assert.match(pullCheckSql, /public\.ledger_pull_projects\([^)]*,\s*1\)/);
+    assert.match(pullCheckSql, /public\.ledger_pull_tasks\([^)]*,\s*1\)/);
+
+    const emitted = [...pullCheckSql.matchAll(/RAISE NOTICE 'PASS \[([a-z0-9_]+)\]/g)].map(
+      (m) => m[1],
+    );
+    const summary = [...statements.at(-1).matchAll(/'PASS \[([a-z0-9_]+)\]'/g)].map(
+      (m) => m[1],
+    );
+    assert.equal(emitted.length, 6);
+    assert.deepEqual(summary, emitted);
+    assert.ok(emitted.includes("a_projects_bytewise_tie_paging"));
+    assert.ok(emitted.includes("a_tasks_bytewise_tie_paging"));
+    assert.ok(emitted.includes("b_pull_isolation"));
+  });
 });
